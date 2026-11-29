@@ -89,6 +89,7 @@ class ProgressAssessor(Protocol):
 
 def prepare_task(task: TaskInput, directive: TaskDirective) -> TaskInput:
     """Preserve the original goal and ordered instructions; later conflicts take precedence."""
+    # 新指令可能改变交付格式。只有对应输入的宿主能签发原文对象选项。
     return TaskInput(
         goal=task.goal,
         constraints=(*task.constraints, f"User update [{directive.input_id}]: {directive.text}"),

@@ -692,3 +692,71 @@ def test_synthesis_feedback_ceiling_covers_both_repair_encodings(http_cap: int |
     assert counter.request_byte_ceiling(4096, request=old) == counter.request_byte_ceiling(
         4096, request=new
     )
+
+
+async def test_task_declared_object_preserves_text_and_refuses_ambiguous_replies() -> None:
+    # 两种协议收到完全相同的供应商字节。只让已声明字段的宿主获得候选。
+    raw = ' { "sources": ["\\u6587", "a\\tb"], "offset": 1e2 }\n'
+    transport = Transport(_response(raw))
+    provider = OpenAICompatibleSessionProvider(
+        OpenAICompatibleConfig(model="test"), transport=transport
+    )
+    base = _session_request()
+    task = TaskInput(schema_version=2, goal="report", json_object_fields=("sources", "offset"))
+    typed = base.model_copy(update={"current": base.current.model_copy(update={"task": task})})
+    with pytest.raises(ModelOutputError) as legacy:
+        await provider.generate_session(base)
+    assert legacy.value.diagnostic.code == "schema_mismatch"
+    for request in (typed, _with_view(typed, "decision"), _with_view(typed, "synthesis")):
+        transport.response = _response(raw)
+        turn = await provider.generate_session(request)
+        assert turn.decision == FinishAction(output=raw)
+        assert "current.task.json_object_fields" in transport.requests[-1]["messages"][0]["content"]
+        transport.response = _response('{"decision":{"kind":"finish","output":"limited"}}')
+        assert (await provider.generate_session(request)).decision == FinishAction(output="limited")
+    for bad in (
+        '{"sources":[]}',
+        '{"sources":[],"offset":0,"extra":1}',
+        '{"sources":[{"x":0,"x":1}],"offset":0}',
+        '{"sources":[],"offset":NaN}',
+        '{"sources":[],"offset":1',
+        "```json\n" + raw + "```",
+        '{"sources":[],"offset":0,"decision":{"kind":"finish"}}',
+    ):
+        transport.response = _response(bad)
+        with pytest.raises(ModelOutputError):
+            await provider.generate_session(typed)
+    for reason in ("length", "content_filter", None, "other"):
+        transport.response = _response(raw, finish_reason=reason)
+        with pytest.raises(ModelOutputError):
+            await provider.generate_session(typed)
+
+
+async def test_current_synthesis_field_repair_takes_precedence_over_task_encoding() -> None:
+    base = _session_request()
+    task = TaskInput(schema_version=2, goal="report", json_object_fields=("summary",))
+    typed = _with_view(
+        base.model_copy(update={"current": base.current.model_copy(update={"task": task})}),
+        "synthesis",
+    )
+    notice = _field_repair_request().current.control
+    repair = typed.model_copy(
+        update={"current": typed.current.model_copy(update={"control": notice})}
+    )
+    provider = OpenAICompatibleSessionProvider(
+        OpenAICompatibleConfig(model="test"),
+        transport=(wire := Transport(_response('{"summary":"ok"}'))),
+    )
+    with pytest.raises(ModelOutputError):
+        await provider.generate_session(repair)
+    assert (
+        "current.control.decision.json_object_fields" in wire.requests[-1]["messages"][0]["content"]
+    )
+    wire.response = _response('{"sources":[],"offset":0}')
+    assert (await provider.generate_session(repair)).decision == FinishAction(
+        output='{"sources":[],"offset":0}'
+    )
+    counter = provider.token_counter(encoding="cl100k_base")
+    assert counter.request_byte_ceiling(4096, request=typed) == counter.request_byte_ceiling(
+        4096, request=repair
+    )

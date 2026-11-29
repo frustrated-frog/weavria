@@ -74,7 +74,9 @@ async def test_steering_replans_stale_model_and_keeps_authored_history_across_re
     model, path = PausedModel(), tmp_path / "db"
     async with SessionEngine(path, model=model, tools=ToolRegistry(())) as engine:
         await engine.create("s")
-        run = asyncio.create_task(engine.send("s", "original goal", input_id="request"))
+        run = asyncio.create_task(
+            engine.send("s", "original goal", input_id="request", json_object_fields=("quote",))
+        )
         await asyncio.wait_for(model.entered.wait(), 1)
         with pytest.raises(SessionBusyError):
             await engine.steer("s", "wrong Run", input_id="wrong", expected_run_id="other")
@@ -89,6 +91,8 @@ async def test_steering_replans_stale_model_and_keeps_authored_history_across_re
             await engine.steer("s", "different requirements", input_id="change")
         model.release.set()
         result = await run
+        # 本修订的宿主许可不能穿过并发修订,旧请求返回的候选仍须丢弃。
+        assert [req.current.task.json_object_fields for req in model.requests] == [("quote",), ()]
         assert "new requirements" in (result.report.output or "")
         data = await facts(engine)
         assert any(isinstance(f, SessionTaskUpdated) and f.update == update for f in data)

@@ -676,6 +676,7 @@ class AgentHarness:
         *,
         input_id: str | None = None,
         application_context: tuple[ApplicationObservation, ...] = (),
+        json_object_fields: tuple[str, ...] = (),
         clarification_id: str | None = None,
     ) -> HarnessResult:
         """共享父期限执行与形成;重复 input_id 不重跑模型,可续接形成。
@@ -703,6 +704,7 @@ class AgentHarness:
                     text,
                     input_id=input_id,
                     application_context=application_context,
+                    json_object_fields=json_object_fields,
                     clarification_id=clarification_id,
                     max_duration=max(0.000001, deadline - loop.time()),
                 )

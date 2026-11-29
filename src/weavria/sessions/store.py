@@ -848,8 +848,8 @@ class SQLiteSessionStore:
                     raise SessionConflictError("input identity already belongs to steering")
                 old = conn.execute(
                     (
-                        "SELECT id,input,ordinal,report,status,application_context FROM runs WHERE "
-                        "session_id=? AND input_id=?"
+                        "SELECT id,input,ordinal,report,status,application_context,config "
+                        "FROM runs WHERE session_id=? AND input_id=?"
                     ),
                     (session_id, input_id),
                 ).fetchone()
@@ -863,6 +863,12 @@ class SQLiteSessionStore:
                     if old[5] != encoded_context:
                         raise SessionConflictError(
                             "input identity was reused with different application context"
+                        )
+                    if json.loads(old[6]).get("input_json_object_fields") != json.loads(config).get(
+                        "input_json_object_fields"
+                    ):
+                        raise SessionConflictError(
+                            "input identity was reused with different output fields"
                         )
                     if old[3]:
                         # 首次请求已经终结时直接重放持久化结果, 不再进入模型和工具链.
@@ -1314,6 +1320,8 @@ class SQLiteSessionStore:
                 # 此字段是请求身份, 不是可以从新调用的默认参数推导的运行配置。
                 previous.pop("clarification_id", None)
                 current.pop("clarification_id", None)
+                # 字段是原始输入的一部分,已随 RunStarted 持久化。resume 没有新输入。
+                previous.pop("input_json_object_fields", None)
                 legacy_fork_history = False
                 if previous != current:
                     if legacy_fork_config is None:

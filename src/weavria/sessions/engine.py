@@ -1270,10 +1270,12 @@ class SessionEngine:
         input_id: str | None = None,
         application_context: tuple[ApplicationObservation, ...] = (),
         clarification_id: str | None = None,
+        json_object_fields: tuple[str, ...] = (),
         max_duration: float | None = None,
     ) -> SessionResult:
         """Persist input before work; duplicates return the original report.
 
+        json_object_fields opts this input into exact-key JSON finish candidates.
         max_duration may shorten, never extend, the configured request deadline.
         """
         return await self._run(
@@ -1281,6 +1283,7 @@ class SessionEngine:
             text,
             input_id=input_id,
             application_context=application_context,
+            json_object_fields=json_object_fields,
             clarification_id=clarification_id,
             max_duration=max_duration,
         )
@@ -1318,10 +1321,17 @@ class SessionEngine:
         application_context: tuple[ApplicationObservation, ...] = (),
         clarification_id: str | None = None,
         max_duration: float | None = None,
+        json_object_fields: tuple[str, ...] = (),
         resume_run_id: str | None = None,
         original_task: TaskInput | None = None,
         source_tool: RegisteredTool | None = None,
     ) -> SessionResult:
+        # 在领取输入前校验宿主声明。原文交付的许可只绑定这条输入,恢复使用已接受任务。
+        declared_task = original_task or (
+            TaskInput(schema_version=2, goal=text, json_object_fields=json_object_fields)
+            if json_object_fields != ()
+            else None
+        )
         support_tools = (*self._support_tools, source_tool) if source_tool else self._support_tools
         if self._closing:
             raise RuntimeError("session engine is closing")
@@ -1387,6 +1397,11 @@ class SessionEngine:
                             if self._compiler_config is not None
                             else 1
                         )
+                    ),
+                    **(
+                        {"input_json_object_fields": declared_task.json_object_fields}
+                        if declared_task is not None and declared_task.json_object_fields
+                        else {}
                     ),
                     **retry_config,
                     **({"extension_plan": plan.model_dump(mode="json")} if plan else {}),
@@ -1521,9 +1536,7 @@ class SessionEngine:
             task = (
                 restored.state.task
                 if restored is not None
-                else original_task
-                if original_task is not None
-                else TaskInput(goal=text)
+                else declared_task or TaskInput(goal=text)
             )
             task_observation = None
             selected = self._tools
@@ -1566,9 +1579,8 @@ class SessionEngine:
                         "clarification is not pending in the current session"
                     )
                 if semantic_base is not None:
-                    task = TaskInput(
-                        goal=text,
-                        revision=semantic_base.version.task_revision + 1,
+                    task = task.model_copy(
+                        update={"revision": semantic_base.version.task_revision + 1}
                     )
                 async with asyncio.timeout(root_budget.remaining(self._clock.monotonic())):
                     # 理解目标之前读取已有记忆。该快照只供本次理解使用;后续每轮

@@ -304,6 +304,25 @@ async def test_input_identity_deduplicates_even_after_restart_and_rejects_change
         assert await engine.send("s", "remember", input_id="stable") == original
 
 
+async def test_input_identity_includes_canonical_finish_fields_after_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "session.db"
+    async with SessionEngine(path, model=Reader(), tools=tools()) as engine:
+        await engine.create("s")
+        result = await engine.send("s", "remember", input_id="one", json_object_fields=("b", "a"))
+    reader = Reader()
+    async with SessionEngine(path, model=reader, tools=tools()) as engine:
+        assert (
+            await engine.send("s", "remember", input_id="one", json_object_fields=("a", "b"))
+            == result
+        )
+        for changed in ((), ("a",)):
+            with pytest.raises(SessionConflictError, match="different output fields"):
+                await engine.send("s", "remember", input_id="one", json_object_fields=changed)
+        assert not reader.requests
+        await engine.send("s", "remember", input_id="two")
+        assert reader.requests[0].current.task.schema_version == 1
+
+
 async def test_progress_factory_is_fresh_per_run_and_version_is_persisted(tmp_path: Path) -> None:
     import json
     import sqlite3

@@ -150,3 +150,17 @@ def test_task_observation_v2_is_explicit_bounded_and_preserves_v1() -> None:
     for version in (True, 2.0, "2", 3):
         with pytest.raises(ValidationError):
             TaskObservation.model_validate({**medium, "schema_version": version})
+
+
+def test_direct_finish_belongs_to_a_versioned_bounded_task() -> None:
+    assert TaskInput(goal="read").model_dump_json() == (
+        '{"schema_version":1,"goal":"read","constraints":[],"revision":1}'
+    )
+    typed = TaskInput(schema_version=2, goal="read", json_object_fields=("quote", "count"))
+    assert typed.json_object_fields == ("count", "quote")
+    assert TaskInput.model_validate_json(typed.model_dump_json()) == typed
+    with pytest.raises(ValidationError):
+        TaskInput(goal="read", json_object_fields=("quote",))
+    for invalid in ((), ("x", "x"), (" ",), ("read_assessment",), ("action",), ("界" * 55,)):
+        with pytest.raises(ValidationError):
+            TaskInput(schema_version=2, goal="read", json_object_fields=invalid)

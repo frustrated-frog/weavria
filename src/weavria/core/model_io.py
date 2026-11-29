@@ -2,7 +2,7 @@
 
 from typing import Literal, Self
 
-from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter, field_validator, model_validator
 
 from ._schema import ContractModel, NonBlankString
 from .actions import AgentAction, ToolCallAction
@@ -10,12 +10,58 @@ from .messages import Message, MessageRole
 from .outcomes import Observation
 
 
-class TaskInput(ContractModel):
+def can_offer_json_fields(fields: tuple[str, ...]) -> bool:
+    """检查直接交付字段的协议歧义与编码开销。"""
+    # 有动作协议同名键的业务对象仍可在 Finish.output 里表达。限制真实 UTF-8/转义
+    # 字节数,为已有控制通道中的原候选摘要、错误码及纠错文本留足空间。
+    return (
+        bool(fields)
+        and len(fields) == len(set(fields))
+        and all(name.strip() for name in fields)
+        and not {
+            "decision",
+            "action",
+            "schema_version",
+            "kind",
+            "reuse_arguments_from_call_id",
+        }.intersection(fields)
+        and len(TypeAdapter(tuple[str, ...]).dump_json(fields)) <= 160
+    )
+
+
+class TaskInput(BaseModel):
     """Current goal and constraints, supplied by the host rather than inferred."""
 
+    model_config = ContractModel.model_config
+    schema_version: Literal[1, 2] = 1
     goal: NonBlankString
     constraints: tuple[NonBlankString, ...] = ()
     revision: int = Field(default=1, ge=1)
+
+    # v2 的字段来自宿主本次输入。将其放在任务内,使 Journal 和投影摘要自然绑定本修订。
+    json_object_fields: tuple[str, ...] = Field(default=(), exclude_if=lambda fields: not fields)
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def validate_version_type(cls, value: object) -> object:
+        return ContractModel.validate_version_type(value)
+
+    @field_validator("json_object_fields")
+    @classmethod
+    def canonical_fields(cls, fields: tuple[str, ...]) -> tuple[str, ...]:
+        # 字段顺序不改变可提交的对象,也不应改变重复输入的身份或任务摘要。
+        return tuple(sorted(fields))
+
+    @model_validator(mode="after")
+    def validate_output_fields(self) -> Self:
+        if self.schema_version == 2:
+            if not can_offer_json_fields(self.json_object_fields) or (
+                "read_assessment" in self.json_object_fields
+            ):
+                raise ValueError("direct JSON finish needs bounded, unambiguous field names")
+        elif self.json_object_fields:
+            raise ValueError("direct JSON finish requires TaskInput v2")
+        return self
 
 
 class ApplicationObservation(ContractModel):

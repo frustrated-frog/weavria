@@ -45,7 +45,8 @@ class CrashStore(SQLiteSessionStore):
         return snapshot
     async def record_resolution(self,resolution,**kwargs):
         await super().record_resolution(resolution,**kwargs)
-        if (point=='boundary' or crash_fork) and resolution.stage=='execution': os._exit(73)
+        settled = resolution.stage=='execution'
+        if (point in ('boundary','object-boundary') or crash_fork) and settled: os._exit(73)
     async def append(self,event):
         await super().append(event)
         if point in ('admitted-mixed','admitted-gated') and event.data.kind=='batch_admitted':
@@ -55,6 +56,8 @@ class CrashStore(SQLiteSessionStore):
 class Provider:
     capabilities=ModelCapabilities(True,True)
     async def generate_session(self,request):
+        if point in ('object-boundary','resume-object'):
+            assert request.current.task.json_object_fields==('quote',)
         if point=='model': os._exit(73)
         if request.current.history:
             if point=='accepted': os._exit(73)
@@ -142,7 +145,7 @@ async def main():
             assert facts.count('tool_started')==1 and facts.count('model_started')==2
         elif point.startswith('resume'):
             old, = await engine.store.history('s')
-            if point=='resume':
+            if point in ('resume','resume-object'):
                 a,b=await asyncio.gather(engine.resume('s',old.run_id),
                                          engine.resume('s',old.run_id), return_exceptions=True)
                 from weavria.sessions import SessionBusyError
@@ -170,7 +173,9 @@ async def main():
                     raise AssertionError('unsafe resume succeeded')
         else:
             await engine.create('s')
-            result=await engine.send('s','original request',input_id='original')
+            fields=('quote',) if point=='object-boundary' else ()
+            result=await engine.send('s','original request', input_id='original',
+                                     json_object_fields=fields)
         if point=='baseline':
             events=await engine.store.events('s')
             facts=[e.data.event.data.kind for e in events if e.data.kind=='run_event']
@@ -365,6 +370,7 @@ async def test_reopen_preserves_exact_acceptance_boundary_after_process_death(
     ("crash", "resume", "reason"),
     [
         ("boundary", "resume", ""),
+        ("object-boundary", "resume-object", ""),
         ("fork-boundary", "fork-resume", ""),
         ("semantic-boundary", "semantic-resume", ""),
         ("semantic-partial-boundary", "semantic-partial-resume", ""),

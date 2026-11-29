@@ -8,8 +8,9 @@ import os
 import re
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, TypeAdapter
 
@@ -21,6 +22,7 @@ from examples.m1_harness import load_dataset, load_environment
 from weavria.context import ContextBuildError, ContextCompilerConfig, validate_recovery_view
 from weavria.core import (
     FinishAction,
+    ModelOutputRejected,
     ModelStarted,
     ModelTurn,
     RecoverContext,
@@ -37,11 +39,12 @@ from weavria.core import (
 )
 from weavria.models import (
     ModelCapabilities,
+    OpenAICompatibleConfig,
     OpenAICompatibleSessionProvider,
     OpenAICompatibleTokenCounter,
     SessionModelProvider,
 )
-from weavria.runtime import RunLimits
+from weavria.runtime import JsonOutputContract, RunLimits
 from weavria.sessions import SessionEngine
 from weavria.tools import ToolRegistry
 
@@ -60,6 +63,26 @@ GOLD = {
 WINDOW = 10240
 OUTPUT = 1024
 MODEL_CALLS = 7
+ANSWER_FIELDS = ("package", "version", "sha256", "source", "quote")
+
+
+class FinishTransport(Transport):
+    """仅累计完整独立对象的次数,正文不离开本次解析。"""
+
+    direct_objects: int = 0
+
+    async def complete(self, body: dict[str, Any]) -> object:
+        response = await super().complete(body)
+        if isinstance(response, dict):
+            try:
+                first = cast(dict[str, Any], response)["choices"][0]
+                parsed = json.loads(first["message"]["content"], object_pairs_hook=unique_object)
+                if first["finish_reason"] == "stop" and isinstance(parsed, dict):
+                    self.direct_objects += int(parsed.keys() == set(ANSWER_FIELDS))
+            except (TypeError, KeyError, ValueError, IndexError):
+                pass
+            return cast(dict[str, Any], response)
+        return response
 
 
 def materials() -> dict[str, str]:
@@ -129,13 +152,22 @@ class CollectionPrefix:
         return turn
 
 
+@dataclass(frozen=True)
+class RecordedReply:
+    content: str
+
+    async def complete(self, body: dict[str, Any]) -> object:
+        return {"choices": [{"message": {"content": self.content}, "finish_reason": "stop"}]}
+
+
 class OfflineLookup:
     """固定查询策略只用于验证两臂可复现;只从当前请求提取答案。"""
 
     capabilities = ModelCapabilities(True, True)
 
-    def __init__(self, group: str) -> None:
+    def __init__(self, group: str, *, raw_finish: bool = False) -> None:
         self.group = group
+        self.raw_finish = raw_finish
         self.package: str | None = None
 
     async def generate_session(self, request: SessionRequest) -> ModelTurn:
@@ -167,19 +199,22 @@ class OfflineLookup:
             for row in chunk.splitlines():
                 fields = row.split("\t")
                 if len(fields) == 3 and fields[0] == self.package:
-                    return ModelTurn(
-                        decision=FinishAction(
-                            output=json.dumps(
-                                dict(
-                                    package=fields[0],
-                                    version=fields[1],
-                                    sha256=fields[2],
-                                    source=ARCHIVE,
-                                    quote=row,
-                                )
-                            )
+                    answer = json.dumps(
+                        dict(
+                            package=fields[0],
+                            version=fields[1],
+                            sha256=fields[2],
+                            source=ARCHIVE,
+                            quote=row,
                         )
                     )
+                    if self.raw_finish:
+                        # 每臂回放同一供应商正文,只让真实适配器决定它能否成为候选。
+                        return await OpenAICompatibleSessionProvider(
+                            OpenAICompatibleConfig(model="offline", max_output_tokens=OUTPUT),
+                            transport=RecordedReply(answer),
+                        ).generate_session(request)
+                    return ModelTurn(decision=FinishAction(output=answer))
         return ModelTurn(decision=FinishAction(output="{}"))
 
 
@@ -201,6 +236,7 @@ class Outcome(BaseModel):
     recoveries_in_next_request: int
     recoveries_on_last_call: tuple[str, ...]
     end_reason: str
+    model_output_errors: tuple[str, ...]
 
 
 async def trial(
@@ -213,6 +249,8 @@ async def trial(
     window: int = WINDOW,
     max_model_calls: int = MODEL_CALLS,
     delivery_budget_guidance: bool = False,
+    direct_finish: bool = False,
+    check_field_types: bool = False,
 ) -> Outcome:
     prefix = CollectionPrefix(continuation)
     corpus = SnapshotCorpus(docs)
@@ -231,6 +269,9 @@ async def trial(
         model=prefix,
         tools=tools,
         token_counter=counter,
+        completion=JsonOutputContract(dict.fromkeys(ANSWER_FIELDS, "string"))
+        if check_field_types
+        else None,
         context_compiler=ContextCompilerConfig(
             window_tokens=window, output_tokens=OUTPUT, safety_tokens=128, policy="recent"
         ),
@@ -253,13 +294,16 @@ async def trial(
         ),
     ) as engine:
         await engine.create("audit")
-        run = await engine.send("audit", goal)
+        run = await engine.send(
+            "audit", goal, json_object_fields=ANSWER_FIELDS if direct_finish else ()
+        )
         events = await engine.store.events("audit", limit=256)
     # 预编译和回取事件都不能证明模型收到原文。事件中的 ModelStarted 序号
     # 对应探针观察的真实请求, 用每条成功回取的全部区间核对紧随其后的输入。
     calls = delivered = 0
     resolved: list[tuple[int, RecoveryResolved]] = []
     end_reason = ""
+    model_output_errors: list[str] = []
     for entry in events:
         if not isinstance(entry.data, SessionRunEvent):
             continue
@@ -268,6 +312,8 @@ async def trial(
             calls += 1
         elif isinstance(data, RecoveryResolved):
             resolved.append((calls, data))
+        elif isinstance(data, ModelOutputRejected):
+            model_output_errors.append(data.diagnostic.code)
         elif isinstance(data, RunEnded):
             end_reason = data.reason
     if len(prefix.requests) != calls or not end_reason:
@@ -316,6 +362,7 @@ async def trial(
             e.notice.status for ordinal, e in resolved if ordinal == max_model_calls
         ),
         end_reason=end_reason,
+        model_output_errors=tuple(model_output_errors),
     )
 
 
@@ -324,7 +371,13 @@ async def main() -> None:
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--pairs", type=int, choices=range(1, 6), default=1)
-    parser.add_argument(
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument(
+        "--compare-finish-format",
+        action="store_true",
+        help="固定按行回取与预算提示, 比较宿主声明的直接 JSON 交付",
+    )
+    comparison.add_argument(
         "--compare-delivery-budget", action="store_true", help="固定按行回取, 比较交付预算提示开关"
     )
     parser.add_argument(
@@ -343,33 +396,38 @@ async def main() -> None:
         base = os.environ["WEAVRIA_MODEL_BASE_URL"].rstrip("/")
         if base != "https://api.openai.com/v1" or os.environ["WEAVRIA_MODEL_NAME"] != model.name:
             raise ValueError("expected frozen M1 provider")
-        transport = Transport(base, os.environ["WEAVRIA_MODEL_API_KEY"], 45)
+        transport = FinishTransport(base, os.environ["WEAVRIA_MODEL_API_KEY"], 45)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             for pair in range(1, args.pairs + 1):
                 for i, group in enumerate(GOLD):
-                    arms: tuple[tuple[Unit, bool], ...] = (
-                        (("line", False), ("line", True))
+                    arms: tuple[tuple[Unit, bool, bool], ...] = (
+                        (("line", True, False), ("line", True, True))
+                        if args.compare_finish_format
+                        else (("line", False, False), ("line", True, False))
                         if args.compare_delivery_budget
-                        else (("passage", False), ("line", False))
+                        else (("passage", False, False), ("line", False, False))
                     )
-                    for unit, guided in arms if (pair + i) % 2 else reversed(arms):
+                    for unit, guided, direct in arms if (pair + i) % 2 else reversed(arms):
                         offset = transport.calls if transport else 0
+                        direct_before = transport.direct_objects if transport else 0
                         model_port = (
                             OpenAICompatibleSessionProvider(
                                 model.provider_config(), transport=transport
                             )
                             if transport
-                            else OfflineLookup(group)
+                            else OfflineLookup(group, raw_finish=args.compare_finish_format)
                         )
                         outcome = await trial(
-                            Path(tmp) / f"{pair}-{group}-{unit}-{guided}.db",
+                            Path(tmp) / f"{pair}-{group}-{unit}-{guided}-{direct}.db",
                             docs,
                             group,
                             unit,
                             model_port,
                             max_model_calls=args.model_calls,
                             delivery_budget_guidance=guided,
+                            direct_finish=direct,
+                            check_field_types=args.compare_finish_format,
                         )
                         print(
                             json.dumps(
@@ -379,6 +437,10 @@ async def main() -> None:
                                     unit=unit,
                                     max_model_calls=args.model_calls,
                                     delivery_budget_guidance=guided,
+                                    direct_finish=direct,
+                                    raw_answer_objects=(transport.direct_objects - direct_before)
+                                    if transport
+                                    else None,
                                     **outcome.model_dump(),
                                     provider=transport.observations[offset:] if transport else [],
                                 )

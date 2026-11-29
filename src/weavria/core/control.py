@@ -34,7 +34,13 @@ from .execution import (
 )
 from .intervention import ActionValueContext, InterventionDecision
 from .lifecycle import RunStatus
-from .model_io import HistoryEntry, TaskInput, TaskObservation, validate_task_observation
+from .model_io import (
+    HistoryEntry,
+    TaskInput,
+    TaskObservation,
+    can_offer_json_fields,
+    validate_task_observation,
+)
 from .outcomes import AgentResult
 from .progress import ProgressAssessment
 from .read_retry import ReadRetryPrediction
@@ -319,24 +325,6 @@ class AdmissionNotice(BaseModel):
         return self
 
 
-def _can_offer_json_fields(fields: tuple[str, ...]) -> bool:
-    # 有动作协议同名键的业务对象仍可在 Finish.output 里表达。限制真实 UTF-8/转义
-    # 字节数,为已有控制通道中的原候选摘要、错误码及纠错文本留足空间。
-    return (
-        bool(fields)
-        and len(fields) == len(set(fields))
-        and all(name.strip() for name in fields)
-        and not {
-            "decision",
-            "action",
-            "schema_version",
-            "kind",
-            "reuse_arguments_from_call_id",
-        }.intersection(fields)
-        and len(TypeAdapter(tuple[str, ...]).dump_json(fields)) <= 160
-    )
-
-
 class CompletionRepair(BaseModel):
     model_config = ContractModel.model_config
     schema_version: Literal[1, 2] = 1
@@ -356,7 +344,7 @@ class CompletionRepair(BaseModel):
     @model_validator(mode="after")
     def validate_object_offer(self) -> Self:
         if self.schema_version == 2:
-            if not _can_offer_json_fields(self.json_object_fields):
+            if not can_offer_json_fields(self.json_object_fields):
                 raise ValueError("direct JSON repair needs bounded, unambiguous field names")
         elif self.json_object_fields:
             raise ValueError("direct JSON repair requires v2")
@@ -367,7 +355,7 @@ class CompletionRepair(BaseModel):
         cls, fields: tuple[str, ...], *, issue_codes: tuple[str, ...], guidance: str
     ) -> Self:
         """由声明输出契约的宿主签发格式选项。过大的字段集合沿用标准 Finish 协议。"""
-        if _can_offer_json_fields(fields):
+        if can_offer_json_fields(fields):
             return cls(
                 schema_version=2,
                 issue_codes=issue_codes,
