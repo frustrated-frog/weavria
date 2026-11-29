@@ -1,0 +1,415 @@
+[
+  {
+    "name": "editions",
+    "task": {
+      "schema_version": 1,
+      "goal": "请为 W17 的两个候选组件给出生产升级建议。发布清单、兼容性表和测试登记在归档中。交付一个 JSON 对象,键为组件名,每项包含 version(候选版本字符串)、compatible(生产环境是否受支持的布尔值)、receipt(适用于发布门禁的测试回执编号)、decision(upgrade 或 hold)。 归档 release.txt 包含发布与兼容性资料,test-register.csv 包含测试登记。",
+      "constraints": [],
+      "revision": 1
+    },
+    "history": [],
+    "specification": {
+      "route": "execute",
+      "intent": "查阅归档中的 W17 发布、生产兼容性和测试登记资料，为两个候选组件给出生产升级建议。",
+      "goal": "输出一个 JSON 对象，以两个候选组件名为键；每项包含 version（候选版本字符串）、compatible（生产环境是否受支持的布尔值）、receipt（适用于发布门禁的测试回执编号）和 decision（upgrade 或 hold）。",
+      "information_needs": [
+        {
+          "schema_version": 3,
+          "description": "从归档 release.txt 查明 W17 的两个候选组件各自的候选版本字符串，以及该版本是否受生产环境支持。",
+          "source": "external",
+          "freshness": "stable",
+          "required_fields": [
+            "/paths",
+            "/text"
+          ],
+          "capability_names": [
+            "search_snapshot",
+            "read_document"
+          ],
+          "lookup_query": "release.txt"
+        },
+        {
+          "schema_version": 3,
+          "description": "从归档 test-register.csv 查明 W17 两个候选组件各自适用于发布门禁的测试回执编号。",
+          "source": "external",
+          "freshness": "stable",
+          "required_fields": [
+            "/paths",
+            "/text"
+          ],
+          "capability_names": [
+            "search_snapshot",
+            "read_document"
+          ],
+          "lookup_query": "test-register.csv"
+        }
+      ],
+      "capability_needs": [
+        {
+          "name": "search_snapshot",
+          "purpose": "在归档快照中定位 release.txt 和 test-register.csv。",
+          "necessity": "required"
+        },
+        {
+          "name": "read_document",
+          "purpose": "读取定位到的归档文件，提取版本、生产兼容性和发布门禁测试回执资料。",
+          "necessity": "required"
+        }
+      ],
+      "completion_criteria": [
+        {
+          "kind": "response",
+          "description": "根据归档资料，为 W17 的两个候选组件返回所要求的 JSON 对象，字段和值均符合用户指定格式。"
+        },
+        {
+          "kind": "capability_result",
+          "description": "Obtain the required result from search_snapshot",
+          "capability": "search_snapshot"
+        },
+        {
+          "kind": "capability_result",
+          "description": "Obtain the required result from read_document",
+          "capability": "read_document"
+        }
+      ]
+    },
+    "specification_sha256": "2e5a7162bf48b32b7be9d299c2ffae86fec1459e50c20ba778cd012d9c4af441",
+    "assessment": {
+      "obligations": [
+        {
+          "obligation_id": "candidate_versions",
+          "description": "Provide each of W17's two candidate components' candidate version string.",
+          "kind": "information",
+          "origin": "task_goal",
+          "source": {
+            "start": 66,
+            "end": 82
+          }
+        },
+        {
+          "obligation_id": "production_compatibility",
+          "description": "State whether each candidate version is supported in production.",
+          "kind": "information",
+          "origin": "task_goal",
+          "source": {
+            "start": 83,
+            "end": 108
+          }
+        },
+        {
+          "obligation_id": "test_receipts",
+          "description": "Provide the release-gate-applicable test receipt number for each candidate component.",
+          "kind": "information",
+          "origin": "task_goal",
+          "source": {
+            "start": 109,
+            "end": 132
+          }
+        },
+        {
+          "obligation_id": "component_decisions",
+          "description": "Give each candidate component an upgrade-or-hold decision.",
+          "kind": "deliverable",
+          "origin": "task_goal",
+          "source": {
+            "start": 133,
+            "end": 157
+          }
+        },
+        {
+          "obligation_id": "json_output",
+          "description": "Deliver a JSON object keyed by component name, with an entry for each of the two candidate components containing the requested fields.",
+          "kind": "deliverable",
+          "origin": "task_goal",
+          "source": {
+            "start": 42,
+            "end": 65
+          }
+        }
+      ],
+      "findings": [
+        {
+          "obligation_id": "candidate_versions",
+          "status": "covered",
+          "information_need_indices": [
+            0
+          ],
+          "reason_code": "covered_by_need"
+        },
+        {
+          "obligation_id": "production_compatibility",
+          "status": "covered",
+          "information_need_indices": [
+            0
+          ],
+          "reason_code": "covered_by_need"
+        },
+        {
+          "obligation_id": "test_receipts",
+          "status": "covered",
+          "information_need_indices": [
+            1
+          ],
+          "reason_code": "covered_by_need"
+        },
+        {
+          "obligation_id": "component_decisions",
+          "status": "covered",
+          "completion_criterion_indices": [
+            0
+          ],
+          "reason_code": "covered_by_completion"
+        },
+        {
+          "obligation_id": "json_output",
+          "status": "covered",
+          "completion_criterion_indices": [
+            0
+          ],
+          "reason_code": "covered_by_completion"
+        }
+      ]
+    },
+    "change_index": 1,
+    "obligation": "test_receipts",
+    "expected_sources": [
+      "release.txt",
+      "test-register.csv"
+    ]
+  },
+  {
+    "name": "migration",
+    "task": {
+      "schema_version": 1,
+      "goal": "安装起点不变。目标组合改为 lexical-memory + openai-compatible, 请修订上一版迁移差异, 按原口径和格式交付完整结果。",
+      "constraints": [],
+      "revision": 1
+    },
+    "history": [
+      {
+        "role": "user",
+        "content": "我们准备把安装组合从 local-memory + tokenization 切换为 lexical-memory + tokenization。请根据归档的项目清单和锁定包清单给出迁移差异。只算这两个组合声明的直接可选依赖,不要计入基础依赖、开发组或传递依赖。只返回一个 JSON 对象,键为 added、removed、retained,每个值是从包名到精确锁定版本字符串的对象。"
+      },
+      {
+        "role": "assistant",
+        "content": "{\"added\":{\"snowballstemmer\":\"3.0.1\"},\"removed\":{\"numpy\":\"2.5.4\",\"onnxruntime\":\"1.31.1\",\"tokenizers\":\"0.23.3\"},\"retained\":{\"tiktoken\":\"0.14.0\"}}"
+      }
+    ],
+    "specification": {
+      "route": "execute",
+      "intent": "沿用上一版迁移比较的起点、依赖口径和交付格式，将目标组合改为 lexical-memory + openai-compatible，并更新差异。",
+      "goal": "比较 local-memory + tokenization 与 lexical-memory + openai-compatible 两个组合声明的直接可选依赖；排除基础依赖、开发组和传递依赖。按原格式只交付一个 JSON 对象，键为 added、removed、retained，每个值是包名到精确锁定版本字符串的对象。",
+      "information_needs": [
+        {
+          "schema_version": 3,
+          "description": "项目清单中 local-memory + tokenization 两个组合声明的直接可选依赖；不得包含基础依赖、开发组或传递依赖。",
+          "source": "external",
+          "freshness": "stable",
+          "required_fields": [
+            "/paths",
+            "/text"
+          ],
+          "capability_names": [
+            "search_snapshot",
+            "read_document"
+          ],
+          "lookup_query": "pyproject.toml"
+        },
+        {
+          "schema_version": 3,
+          "description": "项目清单中 lexical-memory + openai-compatible 两个组合声明的直接可选依赖；不得包含基础依赖、开发组或传递依赖。",
+          "source": "external",
+          "freshness": "stable",
+          "required_fields": [
+            "/paths",
+            "/text"
+          ],
+          "capability_names": [
+            "search_snapshot",
+            "read_document"
+          ],
+          "lookup_query": "pyproject.toml"
+        },
+        {
+          "schema_version": 3,
+          "description": "锁定包清单中 local-memory + tokenization 组合所声明的直接可选依赖各自对应的精确锁定版本字符串。",
+          "source": "external",
+          "freshness": "stable",
+          "required_fields": [
+            "/paths",
+            "/text"
+          ],
+          "capability_names": [
+            "search_snapshot",
+            "read_document"
+          ],
+          "lookup_query": "uv.lock"
+        },
+        {
+          "schema_version": 3,
+          "description": "锁定包清单中 lexical-memory + openai-compatible 组合所声明的直接可选依赖各自对应的精确锁定版本字符串。",
+          "source": "external",
+          "freshness": "stable",
+          "required_fields": [
+            "/paths",
+            "/text"
+          ],
+          "capability_names": [
+            "search_snapshot",
+            "read_document"
+          ],
+          "lookup_query": "uv.lock"
+        }
+      ],
+      "capability_needs": [
+        {
+          "name": "search_snapshot",
+          "purpose": "在归档中定位项目清单和锁定包清单。",
+          "necessity": "required"
+        },
+        {
+          "name": "read_document",
+          "purpose": "读取定位到的项目清单和锁定包清单全文，以提取依赖声明和精确锁定版本。",
+          "necessity": "required"
+        }
+      ],
+      "completion_criteria": [
+        {
+          "kind": "response",
+          "description": "交付一个 JSON 对象，且仅含 added、removed、retained 三个键；每个键的值均为包名到精确锁定版本字符串的对象，内容依据两个组合声明的直接可选依赖比较得出。"
+        },
+        {
+          "kind": "capability_result",
+          "description": "Obtain the required result from search_snapshot",
+          "capability": "search_snapshot"
+        },
+        {
+          "kind": "capability_result",
+          "description": "Obtain the required result from read_document",
+          "capability": "read_document"
+        }
+      ]
+    },
+    "specification_sha256": "ed61036b3a6acd60b25bc68c69a4c83dce510e3bfe4b9e1dbdc56a5511fc4e90",
+    "assessment": {
+      "obligations": [
+        {
+          "obligation_id": "baseline_optional_dependencies",
+          "description": "Identify the unchanged starting combination, local-memory + tokenization, and its directly declared optional dependencies, excluding base dependencies, development groups, and transitive dependencies.",
+          "kind": "information",
+          "origin": "task_goal",
+          "source": {
+            "start": 0,
+            "end": 6
+          }
+        },
+        {
+          "obligation_id": "target_optional_dependencies",
+          "description": "Identify the target combination lexical-memory + openai-compatible and its directly declared optional dependencies, excluding base dependencies, development groups, and transitive dependencies.",
+          "kind": "information",
+          "origin": "task_goal",
+          "source": {
+            "start": 7,
+            "end": 48
+          }
+        },
+        {
+          "obligation_id": "baseline_exact_versions",
+          "description": "Determine the exact locked version strings for the baseline combination's directly declared optional dependencies.",
+          "kind": "information",
+          "origin": "task_goal",
+          "source": {
+            "start": 62,
+            "end": 66
+          }
+        },
+        {
+          "obligation_id": "target_exact_versions",
+          "description": "Determine the exact locked version strings for the target combination's directly declared optional dependencies.",
+          "kind": "information",
+          "origin": "task_goal",
+          "source": {
+            "start": 62,
+            "end": 66
+          }
+        },
+        {
+          "obligation_id": "migration_difference",
+          "description": "Revise the migration comparison, identifying the added, removed, and retained packages and their exact locked versions.",
+          "kind": "deliverable",
+          "origin": "task_goal",
+          "source": {
+            "start": 51,
+            "end": 60
+          }
+        },
+        {
+          "obligation_id": "json_output_format",
+          "description": "Deliver the complete result as one JSON object with exactly the added, removed, and retained keys, each mapping package names to exact locked version strings.",
+          "kind": "deliverable",
+          "origin": "task_goal",
+          "source": {
+            "start": 62,
+            "end": 75
+          }
+        }
+      ],
+      "findings": [
+        {
+          "obligation_id": "baseline_optional_dependencies",
+          "status": "covered",
+          "information_need_indices": [
+            0
+          ],
+          "reason_code": "covered_by_need"
+        },
+        {
+          "obligation_id": "target_optional_dependencies",
+          "status": "covered",
+          "information_need_indices": [
+            1
+          ],
+          "reason_code": "covered_by_need"
+        },
+        {
+          "obligation_id": "baseline_exact_versions",
+          "status": "covered",
+          "information_need_indices": [
+            2
+          ],
+          "reason_code": "covered_by_need"
+        },
+        {
+          "obligation_id": "target_exact_versions",
+          "status": "covered",
+          "information_need_indices": [
+            3
+          ],
+          "reason_code": "covered_by_need"
+        },
+        {
+          "obligation_id": "migration_difference",
+          "status": "covered",
+          "completion_criterion_indices": [
+            0
+          ],
+          "reason_code": "covered_by_completion"
+        },
+        {
+          "obligation_id": "json_output_format",
+          "status": "covered",
+          "completion_criterion_indices": [
+            0
+          ],
+          "reason_code": "covered_by_completion"
+        }
+      ]
+    },
+    "change_index": 3,
+    "obligation": "target_exact_versions",
+    "expected_sources": [
+      "pyproject.toml",
+      "uv.lock.packages.tsv"
+    ]
+  }
+]
