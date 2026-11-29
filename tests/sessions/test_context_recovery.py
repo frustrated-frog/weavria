@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import TypedDict, Unpack
 
@@ -34,6 +35,7 @@ from weavria.core import (
     ToolRecorded,
     ToolSucceededObservation,
 )
+from weavria.harness import AgentHarness, HarnessConfig
 from weavria.models import FakeSessionProvider, ModelCapabilities, OpenAICompatibleTokenCounter
 from weavria.runtime import EventAcceptanceError, JournalCommitError, RunLimits, reduce_event
 from weavria.sessions import SessionEngine
@@ -636,3 +638,63 @@ async def test_continuous_recovery_retains_prior_ranges_until_tool_settlement(
         assert counts == ([1, 2, 2] if retention == "chain" else [1, 1, 0])
         assert state is not None and not state.recovery_ranges
         assert state.recovery_bytes == sum(r.value_bytes for r in state.recovery_seen)
+
+
+@pytest.mark.parametrize("by_line", [False, True])
+async def test_configured_query_granularity_reaches_prompt_journal_and_range(
+    tmp_path: Path,
+    session_counter: OpenAICompatibleTokenCounter,
+    by_line: bool,
+) -> None:
+    base = HarnessConfig(context=config(), configuration_id="query-unit", task_understanding=False)
+    policy = RecoveryLimits(
+        schema_version=3, query_unit="line", retention="chain", max_bytes_per_round=48
+    )
+    chosen = replace(base, recovery_limits=policy) if by_line else base
+    with pytest.raises(ValueError, match="require context recovery"):
+        replace(base, context_recovery=False, recovery_limits=policy)
+
+    row = "violet record\r\n"
+    text = "first record\n" + row + "last record"
+
+    async def read_lines(arguments: Input, context: ToolContext) -> Output:
+        return Output(text=text)
+
+    model = FakeSessionProvider((call("archive", "archive"), recover("violet"), finish()))
+    path = tmp_path / "query-unit.db"
+    async with AgentHarness.from_config(
+        path,
+        model=model,
+        token_counter=session_counter,
+        config=chosen,
+        tools=ToolRegistry(
+            (
+                TypedTool(
+                    name="read",
+                    version="1",
+                    description="Read original",
+                    input_type=Input,
+                    output_type=Output,
+                    execute=read_lines,
+                ),
+            )
+        ),
+    ) as agent:
+        await agent.create("s")
+        result = await agent.send("s", "read the violet record")
+        assert result.session.report.status is RunStatus.COMPLETED
+        events = await agent.sessions.store.events("s")
+    resolved = next(
+        e.data.event.data
+        for e in events
+        if isinstance(e.data, SessionRunEvent) and isinstance(e.data.event.data, RecoveryResolved)
+    )
+    (part,) = resolved.ranges
+    assert text[part.start : part.end] == (row if by_line else text)
+    with sqlite3.connect(path) as db:
+        saved = json.loads(db.execute("SELECT config FROM runs").fetchone()[0])
+    limits = saved["context_recovery"]
+    assert limits["schema_version"] == (3 if by_line else 2)
+    assert limits.get("query_unit") == ("line" if by_line else None)
+    assert limits["retention"] == "chain"
+    assert ("48 encoded value bytes" in saved["instructions"]) == by_line

@@ -392,7 +392,9 @@ class AgentHarness:
             adaptive_capabilities=config.adaptive_capabilities,
             memory=memory,
             history_retrieval=HistoryRetrievalConfig() if config.history_retrieval else None,
-            context_recovery=RecoveryLimits(schema_version=2, retention="chain")
+            context_recovery=(
+                config.recovery_limits or RecoveryLimits(schema_version=2, retention="chain")
+            )
             if config.context_recovery
             else None,
             task_model_projector=(

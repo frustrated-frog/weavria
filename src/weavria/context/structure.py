@@ -7,7 +7,7 @@ from .evidence import PassageContext
 
 
 def text_windows(
-    text: str, *, max_bytes: int = 320
+    text: str, *, max_bytes: int = 320, separate_lines: bool = False
 ) -> Iterator[tuple[int, int, tuple[PassageContext, ...]]]:
     """按行聚合有界窗口,不跨新章节;超长行按 Unicode 字符切分。
 
@@ -68,7 +68,9 @@ def text_windows(
             end = offset + 1
             size += width
         # 行尾接近窗口上限时就切开,避免把下一条完整语句截断。
-        if size >= max_bytes * 3 // 4:
+        # 行级查询在下一行开始前提交当前区间, 保留 CRLF 与原始字符偏移。
+        # 超长单行仍受同一 UTF-8 窗口上限约束。
+        if separate_lines or size >= max_bytes * 3 // 4:
             yield start, end, context
             start, size = end, 0
     if end > start:

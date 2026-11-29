@@ -12,7 +12,7 @@ from .structure import text_windows
 
 
 async def bounded_passages(
-    value: JsonValue, *, max_passages: int, max_bytes: int
+    value: JsonValue, *, max_passages: int, max_bytes: int, separate_lines: bool = False
 ) -> tuple[Passage, ...]:
     """Index exact scalar ranges, rejecting amplification before publishing an index."""
     pending: list[Iterator[tuple[str, JsonValue]]] = [iter((("", value),))]
@@ -74,7 +74,7 @@ async def bounded_passages(
 
             pending.append(elements(current, pointer))
         elif isinstance(current, str) and current:
-            for start, end, context in text_windows(current):
+            for start, end, context in text_windows(current, separate_lines=separate_lines):
                 await add(pointer, start, end, current[start:end], context)
         else:
             await add(pointer, 0, 0, current)

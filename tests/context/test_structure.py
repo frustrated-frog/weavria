@@ -47,3 +47,11 @@ async def test_indented_code_comments_do_not_replace_function_scope() -> None:
     assert len(passages) > 4
     assert all(any("def recover" in c.value for c in p.context) for p in passages[1:])
     assert all(not any(c.value.lstrip().startswith("#") for c in p.context) for p in passages)
+
+
+async def test_line_index_preserves_crlf_empty_final_and_oversized_unicode_lines() -> None:
+    text = "\r\n" + "🌱" * 82 + "\r\n\nlast"
+    passages = await bounded_passages(text, max_passages=8, max_bytes=10000, separate_lines=True)
+    fragments = [json.loads(p.value_json) for p in passages]
+    assert fragments == ["\r\n", "🌱" * 80, "🌱" * 2 + "\r\n", "\n", "last"]
+    assert all(json.loads(p.value_json) == text[p.start : p.end] for p in passages)

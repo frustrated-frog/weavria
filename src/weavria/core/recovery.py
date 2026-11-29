@@ -19,8 +19,10 @@ class RecoveryLimits(BaseModel):
     """Run-wide control-round and original-value payload quotas."""
 
     model_config = ContractModel.model_config
-    schema_version: Literal[1, 2] = 1
+    schema_version: Literal[1, 2, 3] = 1
     retention: Literal["latest", "chain"] = "latest"
+    # v3 固定查询候选的边界, 使重开运行时能重建相同索引。
+    query_unit: Literal["passage", "line"] = "passage"
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -28,16 +30,20 @@ class RecoveryLimits(BaseModel):
         return ContractModel.validate_version_type(value)
 
     @model_serializer(mode="wrap")
-    def preserve_v1_wire(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+    def preserve_legacy_wire(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         data = handler(self)
         if self.schema_version == 1:
             data.pop("retention", None)
+        if self.schema_version < 3:
+            data.pop("query_unit", None)
         return data
 
     @model_validator(mode="after")
-    def versioned_retention(self) -> Self:
+    def versioned_policy(self) -> Self:
         if self.schema_version == 1 and self.retention != "latest":
             raise ValueError("chain retention requires recovery limits v2")
+        if self.schema_version < 3 and self.query_unit != "passage":
+            raise ValueError("line query units require recovery limits v3")
         return self
 
     max_rounds: int = Field(default=4, ge=1, le=32)

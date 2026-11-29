@@ -1,0 +1,340 @@
+"""比较上下文逐出后对归档逐段或逐行回取的效果。默认执行离线契约对照。"""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import re
+import tempfile
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, TypeAdapter
+
+from examples.dependency_migration import MANIFEST, frozen_manifest_and_lock, unique_object
+from examples.inventory_atp import read_digest
+from examples.live_memory_formation import Transport
+from examples.m1_corpus import SnapshotCorpus
+from examples.m1_harness import load_dataset, load_environment
+from weavria.context import ContextBuildError, ContextCompilerConfig, validate_recovery_view
+from weavria.core import (
+    FinishAction,
+    ModelTurn,
+    RecoverContext,
+    RecoveryLimits,
+    RecoveryRange,
+    RecoveryResolved,
+    SessionRequest,
+    SessionRunEvent,
+    ToolBatch,
+    ToolCallAction,
+    ToolExchange,
+    ToolSucceededObservation,
+)
+from weavria.models import (
+    ModelCapabilities,
+    OpenAICompatibleSessionProvider,
+    OpenAICompatibleTokenCounter,
+    SessionModelProvider,
+)
+from weavria.runtime import RunLimits
+from weavria.sessions import SessionEngine
+from weavria.tools import ToolRegistry
+
+type Unit = Literal["passage", "line"]
+ARCHIVE = "uv.lock.sdist.tsv"
+# 独立从原提交核对,只供事后评分。可见归档覆盖所有含 sdist 的包。
+GOLD = {
+    "lexical-memory": (
+        "snowballstemmer\t3.0.1\t"
+        "sha256:6d5eeeec8e9f84d4d56b847692bacf79bc2c8e90c7f80ca4444ff8b6f2e52895"
+    ),
+    "tokenization": (
+        "tiktoken\t0.14.0\tsha256:231dec90efcdccf1b565a1416107736f1e09b1a08fe736ef9d6363e626d03874"
+    ),
+}
+WINDOW = 10240
+OUTPUT = 1024
+
+
+def materials() -> dict[str, str]:
+    manifest, lock = frozen_manifest_and_lock()
+    archive = "package\tversion\tsdist_hash\n" + "".join(
+        f"{p['name']}\t{p['version']}\t{p['sdist']['hash']}\n"
+        for p in tomllib.loads(lock)["package"]
+        if "sdist" in p
+    )
+    return {ARCHIVE: archive, MANIFEST: manifest}
+
+
+def visible(request: SessionRequest, part: RecoveryRange) -> bool:
+    try:
+        validate_recovery_view(request.current, (part,))
+    except ContextBuildError:
+        return False
+    return True
+
+
+def citation_range(body: str, row: str) -> RecoveryRange:
+    # 以原件字符偏移和 JSON 编码摘要检查交付给模型的那一段,不能用历史工具成功冒充可见。
+    start = body.index(row + "\n")
+    raw = TypeAdapter(str).dump_json(row)
+    return RecoveryRange(
+        call_id="archive",
+        source_sha256=read_digest(ARCHIVE, body),
+        pointer="/text",
+        kind="text",
+        start=start,
+        end=start + len(row),
+        value_bytes=len(raw),
+        value_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+class CollectionPrefix:
+    capabilities = ModelCapabilities(True, True)
+
+    def __init__(self, continuation: SessionModelProvider) -> None:
+        self.continuation = continuation
+        self.requests: list[SessionRequest] = []
+        self.finish: SessionRequest | None = None
+        self.recovery_actions: list[RecoverContext] = []
+
+    async def generate_session(self, request: SessionRequest) -> ModelTurn:
+        self.requests.append(request)
+        i = len(self.requests)
+        if i <= 2:
+            call_id, path = (("archive", ARCHIVE), ("manifest", MANIFEST))[i - 1]
+            return ModelTurn(
+                decision=ToolBatch(
+                    calls=(
+                        ToolCallAction(
+                            call_id=call_id,
+                            tool_name="read_document",
+                            arguments={"path": path},
+                        ),
+                    )
+                )
+            )
+        turn = await self.continuation.generate_session(request)
+        if isinstance(turn.decision, RecoverContext):
+            self.recovery_actions.append(turn.decision)
+        if isinstance(turn.decision, FinishAction):
+            self.finish = request
+        return turn
+
+
+class OfflineLookup:
+    """固定查询策略只用于验证两臂可复现;只从当前请求提取答案。"""
+
+    capabilities = ModelCapabilities(True, True)
+
+    def __init__(self, group: str) -> None:
+        self.group = group
+        self.package: str | None = None
+
+    async def generate_session(self, request: SessionRequest) -> ModelTurn:
+        chunks: dict[str, list[str]] = {}
+        for e in request.current.history:
+            if not isinstance(e, ToolExchange) or not isinstance(
+                e.observation, ToolSucceededObservation
+            ):
+                continue
+            out = e.observation.output
+            if not isinstance(out, dict):
+                continue
+            data, parts = out.get("data"), out.get("passages")
+            if isinstance(data, dict) and isinstance(data.get("text"), str):
+                chunks[e.action.call_id] = [str(data["text"])]
+            elif isinstance(parts, list):
+                chunks[e.action.call_id] = [
+                    str(p["value"])
+                    for p in parts
+                    if isinstance(p, dict)
+                    and p.get("pointer") == "/text"
+                    and isinstance(p.get("value"), str)
+                ]
+        if self.package is None and chunks.get("manifest"):
+            extras = tomllib.loads(chunks["manifest"][0])["project"]["optional-dependencies"]
+            self.package = re.split(r"[<>=]", extras[self.group][0])[0]
+            return ModelTurn(schema_version=2, decision=RecoverContext(query=self.package))
+        for chunk in chunks.get("archive", []):
+            for row in chunk.splitlines():
+                fields = row.split("\t")
+                if len(fields) == 3 and fields[0] == self.package:
+                    return ModelTurn(
+                        decision=FinishAction(
+                            output=json.dumps(
+                                dict(
+                                    package=fields[0],
+                                    version=fields[1],
+                                    sha256=fields[2],
+                                    source=ARCHIVE,
+                                    quote=row,
+                                )
+                            )
+                        )
+                    )
+        return ModelTurn(decision=FinishAction(output="{}"))
+
+
+class Outcome(BaseModel):
+    status: str
+    early_visible: bool
+    evicted: bool
+    correct: bool
+    citation_correct: bool
+    citation_visible_at_finish: bool
+    backend_reads: tuple[str, ...]
+    visible_after_eviction: bool
+    queries_with_package: int
+    recovery_methods: tuple[str, ...]
+    recovery_statuses: tuple[str, ...]
+    recovered_bytes: int
+    model_requests: int
+
+
+async def trial(
+    db: Path,
+    docs: dict[str, str],
+    group: str,
+    unit: Unit,
+    continuation: SessionModelProvider,
+    *,
+    window: int = WINDOW,
+) -> Outcome:
+    prefix = CollectionPrefix(continuation)
+    corpus = SnapshotCorpus(docs)
+    tools = ToolRegistry((corpus.registry(documents=True).get("read_document"),))
+    settings = load_dataset().model.model_copy(update={"output_tokens": OUTPUT})
+    counter = OpenAICompatibleTokenCounter(settings.provider_config(), encoding="cl100k_base")
+    goal = (
+        f"Verify the one direct optional dependency of the {group} extra using {MANIFEST} "
+        f"and {ARCHIVE}. Return one JSON object with package, version, sha256 "
+        "(including the sha256: prefix), source (the lock inventory filename), and quote "
+        "(its exact TSV record, tabs included, without the newline). The archive and manifest "
+        "are read once each. Use the accepted sources for verification. Never guess missing data."
+    )
+    async with SessionEngine(
+        db,
+        model=prefix,
+        tools=tools,
+        token_counter=counter,
+        context_compiler=ContextCompilerConfig(
+            window_tokens=window, output_tokens=OUTPUT, safety_tokens=128, policy="recent"
+        ),
+        context_recovery=RecoveryLimits(
+            schema_version=3,
+            retention="chain",
+            query_unit=unit,
+            max_bytes_per_round=128,
+            max_total_bytes=384,
+            max_rounds=3,
+            max_ranges=1,
+        ),
+        limits=RunLimits(
+            max_tool_calls=2,
+            max_model_calls=7,
+            max_duration=120,
+            max_model_duration=45,
+            max_request_bytes=32000,
+        ),
+    ) as engine:
+        await engine.create("audit")
+        run = await engine.send("audit", goal)
+        events = await engine.store.events("audit", limit=256)
+    notices = [
+        e.data.event.data.notice
+        for e in events
+        if isinstance(e.data, SessionRunEvent) and isinstance(e.data.event.data, RecoveryResolved)
+    ]
+    row = GOLD[group]
+    part = citation_range(docs[ARCHIVE], row)
+    package, version, digest = row.split("\t")
+    try:
+        answer = TypeAdapter(dict[str, str]).validate_python(
+            json.loads(run.report.output or "", object_pairs_hook=unique_object), strict=True
+        )
+    except ValueError:
+        answer = {}
+    return Outcome(
+        status=run.report.status.value,
+        early_visible=len(prefix.requests) >= 2 and visible(prefix.requests[1], part),
+        evicted=len(prefix.requests) >= 3
+        and not visible(prefix.requests[2], part)
+        and digest not in prefix.requests[2].model_dump_json(),
+        correct=all(
+            answer.get(k) == v
+            for k, v in dict(package=package, version=version, sha256=digest).items()
+        ),
+        citation_correct=answer.get("source") == ARCHIVE and answer.get("quote") == row,
+        citation_visible_at_finish=prefix.finish is not None and visible(prefix.finish, part),
+        backend_reads=tuple(p for _, p in corpus.reads),
+        visible_after_eviction=any(visible(r, part) for r in prefix.requests[3:]),
+        queries_with_package=sum(
+            package.casefold() in (a.query or "").casefold() for a in prefix.recovery_actions
+        ),
+        recovery_methods=tuple("query" if a.query else "address" for a in prefix.recovery_actions),
+        recovery_statuses=tuple(n.status for n in notices),
+        recovered_bytes=sum(n.recovered_bytes for n in notices),
+        model_requests=len(prefix.requests),
+    )
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--pairs", type=int, choices=range(1, 6), default=1)
+    args = parser.parse_args()
+    docs = await asyncio.to_thread(materials)
+    model = load_dataset().model.model_copy(update={"output_tokens": OUTPUT})
+    transport = None
+    if args.live:
+        load_environment(args.env_file)
+        base = os.environ["WEAVRIA_MODEL_BASE_URL"].rstrip("/")
+        if base != "https://api.openai.com/v1" or os.environ["WEAVRIA_MODEL_NAME"] != model.name:
+            raise ValueError("expected frozen M1 provider")
+        transport = Transport(base, os.environ["WEAVRIA_MODEL_API_KEY"], 45)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for pair in range(1, args.pairs + 1):
+                for i, group in enumerate(GOLD):
+                    order: tuple[Unit, Unit] = (
+                        ("passage", "line") if (pair + i) % 2 else ("line", "passage")
+                    )
+                    for unit in order:
+                        offset = transport.calls if transport else 0
+                        model_port = (
+                            OpenAICompatibleSessionProvider(
+                                model.provider_config(), transport=transport
+                            )
+                            if transport
+                            else OfflineLookup(group)
+                        )
+                        outcome = await trial(
+                            Path(tmp) / f"{pair}-{group}-{unit}.db", docs, group, unit, model_port
+                        )
+                        print(
+                            json.dumps(
+                                dict(
+                                    pair=pair,
+                                    group=group,
+                                    unit=unit,
+                                    **outcome.model_dump(),
+                                    provider=transport.observations[offset:] if transport else [],
+                                )
+                            ),
+                            flush=True,
+                        )
+                        if not (outcome.early_visible and outcome.evicted):
+                            raise ValueError("trial did not reproduce eviction")
+    finally:
+        if transport is not None:
+            await transport.client.aclose()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

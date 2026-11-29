@@ -112,7 +112,12 @@ async def plan_recovery(
     try:
         # Passive scoring hints are not source authorization. Explicit queries may
         # discover any original field in an accepted current-run artifact.
-        sources = await index.load(run_id, records, respect_context_paths=False)
+        sources = await index.load(
+            run_id,
+            records,
+            respect_context_paths=False,
+            separate_lines=request.query is not None and limits.query_unit == "line",
+        )
         # 生成摘要的 Artifact 可显式 read_artifact 查看,但它不是 recover_context
         # 所承诺的原文。摘要视图已经给出底层地址,这里不能以摘要替代证据交付。
         if config.semantic_compaction:

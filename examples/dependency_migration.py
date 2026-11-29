@@ -65,17 +65,24 @@ def expected() -> Delta:
     )
 
 
-def documents() -> dict[str, str]:
+def frozen_blob(name: str, digest: str) -> str:
+    """从同一归档提交读取原件,供独立任务投影不同字段。"""
     root = Path(__file__).resolve().parents[1]
+    data = subprocess.check_output(["git", "show", f"{COMMIT}:{name}"], cwd=root)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("frozen source digest mismatch")
+    return data.decode()
 
-    def blob(name: str, digest: str) -> str:
-        data = subprocess.check_output(["git", "show", f"{COMMIT}:{name}"], cwd=root)
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError("frozen source digest mismatch")
-        return data.decode()
 
-    manifest = blob(MANIFEST, "1b39c05e5d46c059e918703c10a9f0240881bf688f0b76bf90a893096956ef39")
-    lock = blob("uv.lock", "2fc8b0a747b09c43f09ce9073b65b7383e831a6637779ae902acf0dcdb37789b")
+def frozen_manifest_and_lock() -> tuple[str, str]:
+    return (
+        frozen_blob(MANIFEST, "1b39c05e5d46c059e918703c10a9f0240881bf688f0b76bf90a893096956ef39"),
+        frozen_blob("uv.lock", "2fc8b0a747b09c43f09ce9073b65b7383e831a6637779ae902acf0dcdb37789b"),
+    )
+
+
+def documents() -> dict[str, str]:
+    manifest, lock = frozen_manifest_and_lock()
     # 对所有锁记录应用相同的列投影, 不按题目筛选包, 也不计算组别或差集。
     inventory = "name\tversion\n" + "".join(
         f"{p['name']}\t{p['version']}\n" for p in tomllib.loads(lock)["package"]

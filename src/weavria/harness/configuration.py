@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from weavria.context import ContextCompilerConfig
+from weavria.core import RecoveryLimits
 from weavria.runtime import RunLimits
 
 from .capability_discovery import CapabilityDiscoveryConfig
@@ -40,6 +41,8 @@ class HarnessConfig:
     read_retry_feedback: bool = True
     # 将本轮唯一定位的回执地址交给可见读取器。正文覆盖仍由实际读取结果决定。
     source_read_handoff: bool = False
+    # 显式策略同时固定检索单位与回取额度, 供运行落盘并在续跑时校验。
+    recovery_limits: RecoveryLimits | None = None
 
     def __post_init__(self) -> None:
         if not self.configuration_id.strip() or len(self.configuration_id) > 128:
@@ -65,6 +68,12 @@ class HarnessConfig:
             raise ValueError("source read handoff requires task understanding and projection")
         if self.working_records and not self.task_understanding:
             raise ValueError("working records require task understanding")
+        if self.recovery_limits is not None:
+            if not self.context_recovery:
+                raise ValueError("recovery limits require context recovery")
+            object.__setattr__(
+                self, "recovery_limits", RecoveryLimits.model_validate(self.recovery_limits)
+            )
         if self.semantic_discovery is not None and not self.task_understanding:
             raise ValueError("semantic discovery requires task understanding")
         if self.work_recheck and not self.working_records:

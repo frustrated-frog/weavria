@@ -64,7 +64,7 @@ class SourceIndex:
         self.store, self.capacity = store, capacity
         self.max_passages, self.max_bytes = max_passages, max_bytes
         self._history: OrderedDict[str, tuple[Passage, ...]] = OrderedDict()
-        self._cache_sizes: dict[tuple[str, str] | str, int] = {}
+        self._cache_sizes: dict[tuple[str, str, bool] | str, int] = {}
         self._active_passages = self._active_bytes = 0
         self._init_cache()
 
@@ -122,12 +122,17 @@ class SourceIndex:
             self._cache_sizes.pop(key, None)
 
     def _init_cache(self) -> None:
-        self._cache: OrderedDict[tuple[str, str], tuple[ArtifactSnapshot, tuple[Passage, ...]]] = (
-            OrderedDict()
-        )
+        self._cache: OrderedDict[
+            tuple[str, str, bool], tuple[ArtifactSnapshot, tuple[Passage, ...]]
+        ] = OrderedDict()
 
     async def load(
-        self, run_id: str, records: tuple[ToolRecord, ...], *, respect_context_paths: bool = True
+        self,
+        run_id: str,
+        records: tuple[ToolRecord, ...],
+        *,
+        respect_context_paths: bool = True,
+        separate_lines: bool = False,
     ) -> tuple[IndexedSource, ...]:
         self._active_passages = self._active_bytes = 0
         known: set[str] = set()
@@ -144,15 +149,19 @@ class SourceIndex:
                 continue
             if reference.run_id != run_id:
                 raise ContextBuildError("artifact belongs to another run")
-            key = run_id, reference.artifact_id
+            # 相同 Artifact 的被动段落与主动行索引可同时存在, 共用缓存额度。
+            key = run_id, reference.artifact_id, separate_lines
             if key not in self._cache:
-                snapshot = await self.store.get(*key)
+                snapshot = await self.store.get(run_id, reference.artifact_id)
                 if snapshot.reference != reference:
                     raise ContextBuildError("artifact identity disagrees with accepted execution")
                 self._cache[key] = (
                     snapshot,
                     await bounded_passages(
-                        snapshot.value, max_passages=self.max_passages, max_bytes=self.max_bytes
+                        snapshot.value,
+                        max_passages=self.max_passages,
+                        max_bytes=self.max_bytes,
+                        separate_lines=separate_lines,
                     ),
                 )
             snapshot, passages = self._cache[key]

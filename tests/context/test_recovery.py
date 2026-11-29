@@ -1,11 +1,12 @@
 """Recovery preserves exact originals, interval novelty and whole-request budgets."""
 
 import asyncio
+import hashlib
 from dataclasses import replace
 from typing import TypedDict
 
 import pytest
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from weavria.artifacts import ArtifactSnapshot, InMemoryArtifactStore
 from weavria.context import (
@@ -438,3 +439,78 @@ async def test_active_query_can_discover_fields_outside_passive_scoring_hints(
         recovery_ranges=result.ranges,
     )
     assert "violet" in compiled.request_json
+
+
+async def test_line_queries_use_exact_original_rows_with_separate_cached_granularity(
+    session_counter: OpenAICompatibleTokenCounter,
+) -> None:
+    # 前后行与目标行能装入同一索引段,只有目标行本身能装入本轮回取。
+    store = InMemoryArtifactStore()
+    target = 'violet\t"甲🌱"\\end\r\n'
+    before = "nearby " * 15 + "\r\n"
+    original = before + target + "neighbor " * 10
+    records = await records_for(store, ({"a/b": original},))
+    ref = records[0].artifact
+    assert ref is not None
+    engine = compiler(store, session_counter)
+    limits = RecoveryLimits(schema_version=3, query_unit="line", max_bytes_per_round=32)
+    args = SearchArguments(
+        run_id="run", revision=1, records=records, seen=(), limits=limits, round=1, used_bytes=0
+    )
+    query = RecoverContext(query="violet")
+    baseline = args.copy()
+    baseline["limits"] = RecoveryLimits(max_bytes_per_round=32)
+    assert (await engine.plan_recovery(**baseline, request=query)).notice.status == "budget"
+    found = await engine.plan_recovery(**args, request=query)
+    (part,) = found.ranges
+    assert (part.pointer, part.start, part.end) == ("/a~1b", len(before), len(before + target))
+    raw = TypeAdapter(str).dump_json(target)
+    assert part.value_sha256 == hashlib.sha256(raw).hexdigest()
+    assert part.value_bytes == found.notice.recovered_bytes == len(raw)
+    assert (await engine.plan_recovery(**baseline, request=query)).notice.status == "budget"
+    exact = RecoverContext(
+        call_id="c0", source_sha256=ref.sha256, pointer="/a~1b", start=len(before) - 2, length=7
+    )
+    assert (await engine.plan_recovery(**args, request=exact)).ranges == (
+        await engine.plan_recovery(**baseline, request=exact)
+    ).ranges
+    args["seen"] = found.ranges
+    assert (await engine.plan_recovery(**args, request=query)).notice.status == "redundant"
+
+
+async def test_dense_line_queries_respect_index_limits_without_poisoning_passage_index(
+    session_counter: OpenAICompatibleTokenCounter,
+) -> None:
+    store = InMemoryArtifactStore()
+    records = await records_for(store, ({"text": "short\n" * 80},))
+    engine = SessionContextCompiler(
+        store,
+        config=ContextCompilerConfig(window_tokens=20000, output_tokens=256, max_index_passages=8),
+        counter=session_counter,
+    )
+    args = SearchArguments(
+        run_id="run",
+        revision=1,
+        records=records,
+        seen=(),
+        limits=RecoveryLimits(schema_version=3, query_unit="line"),
+        round=1,
+        used_bytes=0,
+    )
+    search = RecoverContext(query="short")
+    refused = await engine.plan_recovery(**args, request=search)
+    assert refused.notice.status == "budget" and not refused.ranges
+    args["limits"] = RecoveryLimits()
+    assert (await engine.plan_recovery(**args, request=search)).notice.status == "recovered"
+
+
+def test_line_policy_requires_v3_and_older_recovery_wires_round_trip() -> None:
+    for limits in (RecoveryLimits(), RecoveryLimits(schema_version=2, retention="chain")):
+        legacy = limits.model_dump(mode="json")
+        assert "query_unit" not in legacy
+        assert ("retention" in legacy) == (limits.schema_version >= 2)
+        assert RecoveryLimits.model_validate(legacy).model_dump(mode="json") == legacy
+        with pytest.raises(ValidationError, match="line query units"):
+            RecoveryLimits.model_validate(legacy | {"query_unit": "line"})
+    chosen = RecoveryLimits(schema_version=3, retention="chain", query_unit="line")
+    assert RecoveryLimits.model_validate_json(chosen.model_dump_json()) == chosen

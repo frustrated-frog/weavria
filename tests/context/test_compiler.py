@@ -1087,8 +1087,12 @@ async def test_long_history_reuses_indices_across_steering_with_bounded_search(
     original = indexing.bounded_passages
     builds = 0
 
-    async def count_index(value: JsonValue, *, max_passages: int, max_bytes: int):
+    async def count_index(
+        value: JsonValue, *, max_passages: int, max_bytes: int, separate_lines: bool = False
+    ):
         nonlocal builds
+        # 被动历史重选始终复用段落索引。
+        assert not separate_lines
         builds += 1
         return await original(value, max_passages=max_passages, max_bytes=max_bytes)
 
