@@ -48,6 +48,9 @@ class CrashStore(SQLiteSessionStore):
         if (point=='boundary' or crash_fork) and resolution.stage=='execution': os._exit(73)
     async def append(self,event):
         await super().append(event)
+        if point in ('admitted-mixed','admitted-gated') and event.data.kind=='batch_admitted':
+            os._exit(73)
+        if point=='before-admission' and event.data.kind=='turn_decided': os._exit(73)
         if point=='finish' and isinstance(event.data,RunEnded): os._exit(73)
 class Provider:
     capabilities=ModelCapabilities(True,True)
@@ -59,6 +62,9 @@ class Provider:
             return ModelTurn(decision=FinishAction(output='actual answer'))
         action=ToolCallAction(call_id='call',tool_name='produce',
                              arguments={'value':'actual source'})
+        if point.endswith(('-mixed','-gated')):
+            effect=action.model_copy(update={'call_id':'effect','tool_name':'publish'})
+            return ModelTurn(decision=ToolBatch(calls=(action,effect)))
         return ModelTurn(decision=ToolBatch(calls=(action,)))
 class Revoked:
     async def authorize(self,*args):
@@ -105,10 +111,17 @@ async def main():
         config['extensions'] = HarnessExtensions((trace,))
     tool=TypedTool(name='produce',version='1',description='produce evidence',
                    input_type=In,output_type=Out,execute=produce)
+    tools=(tool,)
+    if point.endswith(('-mixed','-gated')):
+        # 受限工具排在第二位。恢复必须在派发第一个读取前就拒绝整个批次。
+        tools+=(TypedTool(name='publish',version='1',description='publish result',
+                          input_type=In,output_type=Out,execute=produce,
+                          behavior='side_effect' if point.endswith('-mixed') else 'read_only',
+                          approval_required=point.endswith('-gated')),)
     if point=='resume' and extension_variant=='enable-retry':
         config['read_retry_experience']=True
     engine=SessionEngine(Path(sys.argv[1]),model=Provider(),
-                         tools=ToolRegistry((tool,)),
+                         tools=ToolRegistry(tools),
                          clock=ExpiredClock() if point=='resume-expired' else None,
                          policy=Revoked() if point=='resume-revoked' else None, **config)
     engine.store=CrashStore(Path(sys.argv[1]), clock=engine._clock)
@@ -363,6 +376,9 @@ async def test_reopen_preserves_exact_acceptance_boundary_after_process_death(
             "resume_configuration_changed",
         ),
         ("semantic-boundary", "semantic-conflict", "resume_task_version_changed"),
+        ("before-admission", "resume-unsafe", "resume_unsafe_boundary"),
+        ("admitted-mixed", "resume-mixed", "resume_requires_replay_safe_reads"),
+        ("admitted-gated", "resume-gated", "resume_admission_changed"),
         ("tool", "resume-unsafe", "resume_unsafe_boundary"),
         ("artifact", "resume-unsafe", "resume_unsafe_boundary"),
         ("accepted", "resume-unsafe", "resume_unsafe_boundary"),

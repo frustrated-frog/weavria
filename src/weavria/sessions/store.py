@@ -27,6 +27,7 @@ from weavria.core import (
     MAX_FORK_TURNS,
     ApplicationObservation,
     ArtifactRef,
+    BatchAdmitted,
     ContextCompilation,
     ContextSelected,
     ControlEvent,
@@ -1434,7 +1435,7 @@ class SQLiteSessionStore:
         assert turn is not None
         if (
             not events
-            or not isinstance(events[-1].data, ToolRecorded)
+            or not isinstance(events[-1].data, (BatchAdmitted, ToolRecorded))
             or proposal is None
             or proposal.stage != "proposal"
             or proposal.next_step != "dispatch"

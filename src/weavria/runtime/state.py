@@ -158,21 +158,21 @@ class RunState:
         """Return pending calls for a safe open batch; an empty tuple needs only settlement."""
         turn, admission = self.turn, self.admission
         if (
-            self.phase is not Phase.TOOL
+            self.phase not in (Phase.ACTION, Phase.TOOL)
             or self.model_revision != self.task.revision
             or self.finalization is not None
             or self.pending_poll is not None
             or self.active_call_ids
             or self.skipped_call_ids
-            or not self.settled_call_ids
             or turn is None
             or not isinstance(turn.decision, ToolBatch)
             or admission is None
             or admission.schema_version < 3
         ):
             return None
-        # 兄弟可乱序完成, 但调度器按提案顺序启动。没有进行中的调用时, 已结算
-        # 的身份必须构成前缀。ToolStarted 后缺 ToolRecorded 的位置不能视为未派发。
+        # 准入后、首次 ToolStarted 前仍处于 ACTION, 已完成前缀长度为零。
+        # 兄弟可乱序完成, 但没有进行中调用时, 已结算的身份必须构成提案前缀。
+        # 一旦有 ToolStarted 而没有对应回执, 就不能把它算作待派发。
         calls = turn.decision.calls
         count = len(self.settled_call_ids)
         if set(self.settled_call_ids) != {call.call_id for call in calls[:count]}:
