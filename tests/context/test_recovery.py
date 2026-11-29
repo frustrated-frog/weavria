@@ -514,3 +514,18 @@ def test_line_policy_requires_v3_and_older_recovery_wires_round_trip() -> None:
             RecoveryLimits.model_validate(legacy | {"query_unit": "line"})
     chosen = RecoveryLimits(schema_version=3, retention="chain", query_unit="line")
     assert RecoveryLimits.model_validate_json(chosen.model_dump_json()) == chosen
+
+
+def test_delivery_guidance_is_explicit_and_v1_to_v3_keep_their_wire_shapes() -> None:
+    for limits in (
+        RecoveryLimits(),
+        RecoveryLimits(schema_version=2, retention="chain"),
+        RecoveryLimits(schema_version=3, retention="chain", query_unit="line"),
+    ):
+        old = limits.model_dump(mode="json")
+        assert "delivery_budget_guidance" not in old
+        assert RecoveryLimits.model_validate_json(limits.model_dump_json()) == limits
+        with pytest.raises(ValidationError, match="requires recovery limits v4"):
+            RecoveryLimits.model_validate(old | {"delivery_budget_guidance": True})
+    enabled = RecoveryLimits(schema_version=4, query_unit="line", delivery_budget_guidance=True)
+    assert RecoveryLimits.model_validate_json(enabled.model_dump_json()) == enabled

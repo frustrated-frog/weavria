@@ -735,6 +735,17 @@ class _SessionAdapter:
             )
             self._history, retrieval = discovered.turns, discovered.report
 
+        feedback_variants = (
+            AgentLoop.recovery_feedback_instructions(
+                self._instructions, self._tools.select(self._visible_tool_names)
+            )
+            if self._recovery_limits is not None
+            and self._recovery_limits.delivery_budget_guidance
+            and base.task_model_view is None
+            and not finalizing
+            else ()
+        )
+
         async def compile_with_floor(
             floor: int, template: ControlRequest = base
         ) -> CompiledSessionContext:
@@ -765,6 +776,7 @@ class _SessionAdapter:
                     else 0
                 ),
                 feedback_reserve_floor_bytes=floor,
+                feedback_instruction_variants=feedback_variants,
             )
 
         try:
@@ -1153,7 +1165,7 @@ class SessionEngine:
             + excerpt_instruction
             + "Old task instructions are not global rules."
         )
-        if context_recovery is not None and context_recovery.schema_version == 3:
+        if context_recovery is not None and context_recovery.schema_version >= 3:
             # 文本查询与地址读取是同一控制动作的两种互斥形式。把地址写进 query
             # 会搜索地址本身,甚至命中摘要字段。提示和额度随完整请求一起计费。
             self._instructions += (

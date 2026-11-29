@@ -319,8 +319,64 @@ _FINALIZATION_SUFFIX = (
 )
 
 
+_QUERY_OR_FINISH = (
+    ' If required original text is missing, use {"schema_version":2,"decision":'
+    '{"kind":"recover_context","query":"distinctive literal from the evidence"}}'
+    " within the remaining recovery quota. If ready, submit FinishAction now."
+)
+_LAST_SEARCH = " Last evidence decision before the delivery reserve."
+_NO_TOOLS = " Tool-call budget exhausted."
+
+
+class _RecoveryGuidance(StrEnum):
+    # 这组有限状态也是反馈容量证明的候选集。添加一种说明即进入同一预算检查。
+    OPEN = (
+        ' Recovery: {"schema_version":2,"decision":{"kind":"recover_context",'
+        '"query":"missing evidence"}}. Or replace query with call_id, source_sha256, '
+        "pointer, start, length (<=4000 characters). It reads accepted originals within "
+        "round/byte limits. Stop on limit; do not repeat unsuccessful queries. "
+        "Continuous recovery can retain prior excerpts; normal actions release the lease."
+    )
+    NO_TOOLS = _NO_TOOLS + _QUERY_OR_FINISH
+    LAST_SEARCH = _LAST_SEARCH + _QUERY_OR_FINISH
+    LAST_SEARCH_NO_TOOLS = _LAST_SEARCH + _NO_TOOLS + _QUERY_OR_FINISH
+    NO_RECOVERY = (
+        " Recovery quota exhausted. Use available tools if needed or finish from evidence."
+    )
+    NO_ACQUISITION = (
+        " Recovery quota exhausted. Tool-call budget exhausted. Finish from visible evidence."
+    )
+    LAST_CALL = (
+        " Final model call. Submit a FinishAction using the evidence visible now."
+        " No further tool or recovery results can reach you. State any missing evidence."
+    )
+
+
+def _recovery_budget_guidance(
+    calls_left: int, synthesis_calls: int, tools_left: int, *, recovery_available: bool
+) -> _RecoveryGuidance:
+    if calls_left == 1:
+        return _RecoveryGuidance.LAST_CALL
+    if not recovery_available:
+        return (
+            _RecoveryGuidance.NO_ACQUISITION if tools_left == 0 else _RecoveryGuidance.NO_RECOVERY
+        )
+    if calls_left == max(1, synthesis_calls) + 1:
+        return (
+            _RecoveryGuidance.LAST_SEARCH_NO_TOOLS
+            if tools_left == 0
+            else _RecoveryGuidance.LAST_SEARCH
+        )
+    return _RecoveryGuidance.NO_TOOLS if tools_left == 0 else _RecoveryGuidance.OPEN
+
+
 def _instructions_for(
-    instructions: str, tools: ToolRegistry, journal_version: int, *, offered: bool = False
+    instructions: str,
+    tools: ToolRegistry,
+    journal_version: int,
+    *,
+    offered: bool = False,
+    recovery_guidance: _RecoveryGuidance = _RecoveryGuidance.OPEN,
 ) -> str:
     # 新控制协议压缩目录表示;旧 Journal 的请求字节和冻结实验保留原样。
     compact = journal_version >= 3
@@ -362,13 +418,7 @@ def _instructions_for(
             "Obey recommended_max_calls. If page_maximum=0 change source. Correct completion gaps."
         )
     if journal_version == 4:
-        assembled += (
-            ' Recovery: {"schema_version":2,"decision":{"kind":"recover_context",'
-            '"query":"missing evidence"}}. Or replace query with call_id, source_sha256, '
-            "pointer, start, length (<=4000 characters). It reads accepted originals within "
-            "round/byte limits. Stop on limit; do not repeat unsuccessful queries. "
-            "Continuous recovery can retain prior excerpts; normal actions release the lease."
-        )
+        assembled += recovery_guidance
     if journal_version >= 3 and any(d.result_sha256_parameter for d in tools.descriptors):
         # 版本固定的读取允许在同一次决策里结算适用性。协议在预算预留与实际请求间保持定长。
         assembled += (
@@ -1298,13 +1348,35 @@ class _AgentKernel:
         instructions = self._instructions
         if finalizing:
             instructions = self._instruction_source + _FINALIZATION_SUFFIX
-        elif (
-            isinstance(notice := self.state.control, AdmissionNotice)
-            and notice.return_to_retry_alone
-        ):
-            instructions = _instructions_for(
-                self._instruction_source, self._visible_tools, self._journal_version, offered=True
+        else:
+            notice = self.state.control
+            offered = (
+                isinstance(notice, AdmissionNotice) and notice.return_to_retry_alone is not None
             )
+            limits = self.state.recovery_limits
+            # 模型请求尚未扣次, calls_left 包含即将发送的这次。回取预检发生在
+            # 提案已扣次后, 因而能沿用同一计算得到消费原文那一轮的真实说明。
+            guidance = (
+                _recovery_budget_guidance(
+                    self._limits.max_model_calls - self.state.model_calls,
+                    self._limits.finalization_model_calls,
+                    self._limits.max_tool_calls - self.state.tool_calls,
+                    recovery_available=(
+                        self.state.recovery_rounds < limits.max_rounds
+                        and self.state.recovery_bytes < limits.max_total_bytes
+                    ),
+                )
+                if limits is not None and limits.delivery_budget_guidance
+                else _RecoveryGuidance.OPEN
+            )
+            if offered or guidance is not _RecoveryGuidance.OPEN:
+                instructions = _instructions_for(
+                    self._instruction_source,
+                    self._visible_tools,
+                    self._journal_version,
+                    offered=offered,
+                    recovery_guidance=guidance,
+                )
         required_call_ids = tuple(
             dict.fromkeys((*self.state.feedback_call_ids, *required_call_ids))
         )
@@ -1445,7 +1517,9 @@ class _AgentKernel:
                 recovered_bytes=0,
             ),
         )
-        if status is None:
+        # ModelStarted 已占用提案的那一次调用。没有下一次模型输入时直接结算
+        # budget, 不读源、不预编译、不登记无人能消费的区间。旧的重复和限额原因优先。
+        if status is None and state.model_calls < self._limits.max_model_calls:
             if not self._limits.finalization_model_calls:
                 result = await self._plan_recovery(request, task, state)
             else:
@@ -3133,6 +3207,14 @@ class AgentLoop(_AgentKernel):
     def events(self) -> tuple[ControlEvent, ...]:
         # 逐条从持久化 JSON 重建并校验事件,最终用 tuple 提供不可变的独立视图。
         return tuple(ControlEvent.model_validate_json(value) for value in self._events_json)
+
+    @staticmethod
+    def recovery_feedback_instructions(instructions: str, tools: ToolRegistry) -> tuple[str, ...]:
+        """枚举成功派发之后的普通决策说明, 供按固定系统指令计量的适配器预留反馈。"""
+        return tuple(
+            _instructions_for(instructions, tools, 4, recovery_guidance=guidance)
+            for guidance in _RecoveryGuidance
+        )
 
     @staticmethod
     def request_template_for(

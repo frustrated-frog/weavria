@@ -10,11 +10,15 @@ from typing import TypedDict, Unpack
 import pytest
 from pydantic import BaseModel
 
-from weavria.context import ContextCompilerConfig, SessionContextCompiler
+from weavria.context import ContextCompilerConfig, SessionContextCompiler, validate_recovery_view
 from weavria.core import (
     BatchAdmitted,
+    BatchRejected,
     ContextSelected,
     ControlEvent,
+    ControlRequest,
+    EvidenceDeliveryManifest,
+    FinalizationStarted,
     FinishAction,
     ModelTurn,
     RecoverContext,
@@ -27,17 +31,27 @@ from weavria.core import (
     SessionContextCompiled,
     SessionRequest,
     SessionRunEvent,
+    TaskInput,
     TaskRevised,
     ToolBatch,
     ToolCallAction,
     ToolExchange,
     ToolRecord,
     ToolRecorded,
+    ToolStarted,
     ToolSucceededObservation,
 )
 from weavria.harness import AgentHarness, HarnessConfig
 from weavria.models import FakeSessionProvider, ModelCapabilities, OpenAICompatibleTokenCounter
-from weavria.runtime import EventAcceptanceError, JournalCommitError, RunLimits, reduce_event
+from weavria.runtime import (
+    AgentLoop,
+    CompletionContext,
+    EventAcceptanceError,
+    FinalizationAssessment,
+    JournalCommitError,
+    RunLimits,
+    reduce_event,
+)
 from weavria.sessions import SessionEngine
 from weavria.tools import ToolContext, ToolRegistry, TypedTool
 
@@ -698,3 +712,195 @@ async def test_configured_query_granularity_reaches_prompt_journal_and_range(
     assert limits.get("query_unit") == ("line" if by_line else None)
     assert limits["retention"] == "chain"
     assert ("48 encoded value bytes" in saved["instructions"]) == by_line
+
+
+@pytest.mark.parametrize("guided", [False, True])
+async def test_last_model_proposal_settles_without_planning_or_charging_source_bytes(
+    tmp_path: Path,
+    session_counter: OpenAICompatibleTokenCounter,
+    monkeypatch: pytest.MonkeyPatch,
+    guided: bool,
+) -> None:
+    async def unexpected_search(
+        self: SessionContextCompiler, **kwargs: Unpack[PlanArguments]
+    ) -> RecoveryResolved:
+        raise AssertionError("there is no future model call to consume this search")
+
+    monkeypatch.setattr(SessionContextCompiler, "plan_recovery", unexpected_search)
+    model = FakeSessionProvider((call("archive", "archive"), recover()))
+    async with SessionEngine(
+        tmp_path / "last.db",
+        model=model,
+        tools=registry(),
+        context_compiler=config(),
+        token_counter=session_counter,
+        limits=RunLimits(max_model_calls=2),
+        context_recovery=RecoveryLimits(
+            schema_version=4 if guided else 3, delivery_budget_guidance=guided
+        ),
+    ) as engine:
+        await engine.create("s")
+        report = (await engine.send("s", "work")).report
+        events = await engine.store.events("s")
+    assert report.status is RunStatus.BUDGET_EXHAUSTED
+    assert len(model.requests) == 2
+    assert ("Final model call." in model.requests[-1].current.instructions) is guided
+    state = None
+    for entry in events:
+        if isinstance(entry.data, SessionRunEvent):
+            state = reduce_event(state, entry.data.event)
+            if isinstance(entry.data.event.data, RecoveryResolved):
+                assert entry.data.event.data.notice.status == "budget"
+                assert entry.data.event.data.ranges == ()
+    assert state is not None and state.recovery_rounds == 1 and state.recovery_bytes == 0
+    assert not state.recovery_seen and state.model_calls == 2
+    facts = [e.data.event.data for e in events if isinstance(e.data, SessionRunEvent)]
+    ended = facts[-1]
+    assert isinstance(ended, RunEnded) and ended.reason == "model_calls"
+    assert sum(isinstance(f, RecoveryResolved) for f in facts) == 1
+
+
+class ReserveOnly:
+    version = "test-explicit-synthesis-reserve/1"
+
+    async def assess(
+        self,
+        context: CompletionContext,
+        *,
+        request: ControlRequest | None,
+        manifest: EvidenceDeliveryManifest | None,
+    ) -> FinalizationAssessment:
+        return FinalizationAssessment(False, "limited")
+
+
+@pytest.mark.parametrize("reserve", [0, 2])
+async def test_last_evidence_turn_delivers_lease_to_next_request_within_original_limit(
+    tmp_path: Path,
+    session_counter: OpenAICompatibleTokenCounter,
+    reserve: int,
+) -> None:
+    # 已读较早原件被逐出。单次回取之后, 普通末轮或已有策略的收尾轮都须真正收到区间。
+    model = FakeSessionProvider(
+        (call("archive", "archive"), call("work", "work"), recover(), finish())
+    )
+    async with SessionEngine(
+        tmp_path / "delivery.db",
+        model=model,
+        tools=registry(),
+        context_compiler=config(),
+        token_counter=session_counter,
+        context_recovery=RecoveryLimits(schema_version=4, delivery_budget_guidance=True),
+        finalization=ReserveOnly() if reserve else None,
+        limits=RunLimits(
+            max_model_calls=3 + max(1, reserve),
+            finalization_model_calls=reserve,
+            max_tool_calls=4 if reserve else 2,
+            max_request_bytes=18000,
+        ),
+    ) as engine:
+        await engine.create("s")
+        report = (await engine.send("s", "work")).report
+        facts = [
+            e.data.event.data
+            for e in await engine.store.events("s")
+            if isinstance(e.data, SessionRunEvent)
+        ]
+    assert report.status is RunStatus.COMPLETED and len(model.requests) == 4
+    _, _, evidence, delivery = (r.current for r in model.requests)
+    assert "violet" not in evidence.model_dump_json()
+    assert "Last evidence decision" in evidence.instructions
+    assert ("Tool-call budget exhausted." in evidence.instructions) == (not reserve)
+    assert ("FINALIZATION:" if reserve else "Final model call.") in delivery.instructions
+    assert sum(isinstance(f, FinalizationStarted) for f in facts) == bool(reserve)
+    (recovered,) = [f for f in facts if isinstance(f, RecoveryResolved)]
+    assert recovered.notice.status == "recovered" and recovered.notice.recovered_bytes > 0
+    validate_recovery_view(delivery, recovered.ranges)
+    assert "violet" in delivery.model_dump_json()
+    assert len([f for f in facts if isinstance(f, ToolRecorded)]) == 2
+
+
+@pytest.mark.parametrize(
+    "max_rounds,middle,last",
+    [(1, "limit", "limit"), (2, "redundant", "limit"), (3, "redundant", "redundant")],
+)
+async def test_final_call_preserves_existing_quota_and_duplicate_outcomes(
+    tmp_path: Path,
+    session_counter: OpenAICompatibleTokenCounter,
+    max_rounds: int,
+    middle: str,
+    last: str,
+) -> None:
+    model = FakeSessionProvider((call("archive", "archive"), recover(), recover(), recover()))
+    async with SessionEngine(
+        tmp_path / "quota.db",
+        model=model,
+        tools=registry(),
+        context_compiler=config(),
+        token_counter=session_counter,
+        limits=RunLimits(max_model_calls=4),
+        context_recovery=RecoveryLimits(
+            schema_version=4, max_rounds=max_rounds, delivery_budget_guidance=True
+        ),
+    ) as engine:
+        await engine.create("s")
+        assert (await engine.send("s", "work")).report.status is RunStatus.BUDGET_EXHAUSTED
+        results = [
+            e.data.event.data
+            for e in await engine.store.events("s")
+            if isinstance(e.data, SessionRunEvent)
+            and isinstance(e.data.event.data, RecoveryResolved)
+        ]
+    assert [r.notice.status for r in results] == ["recovered", middle, last]
+    assert ("Recovery quota exhausted." in model.requests[2].current.instructions) == (
+        max_rounds == 1
+    )
+    assert results[-1].notice.recovered_bytes == 0
+
+
+async def test_future_budget_hint_token_cost_is_reserved_before_tool_dispatch(
+    tmp_path: Path,
+    session_counter: OpenAICompatibleTokenCounter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 此计量器模拟末轮系统指令分词昂贵的边界。探测下一轮时必须先于被拒绝的工具效果。
+    original = session_counter.request_byte_ceiling
+    checked = False
+
+    def ceiling(input_tokens: int, *, request: SessionRequest | None = None) -> int:
+        nonlocal checked
+        if request and "Final model call." in request.current.instructions:
+            checked = True
+            return 128
+        return original(input_tokens, request=request)
+
+    monkeypatch.setattr(session_counter, "request_byte_ceiling", ceiling)
+    model = FakeSessionProvider((call("archive", "archive"), finish()))
+    async with SessionEngine(
+        tmp_path / "feedback.db",
+        model=model,
+        tools=registry(),
+        context_compiler=config(),
+        token_counter=session_counter,
+        limits=RunLimits(max_model_calls=2),
+        context_recovery=RecoveryLimits(schema_version=4, delivery_budget_guidance=True),
+    ) as engine:
+        await engine.create("s")
+        await engine.send("s", "work")
+        facts = [
+            e.data.event.data
+            for e in await engine.store.events("s")
+            if isinstance(e.data, SessionRunEvent)
+        ]
+    assert checked and len(model.requests) == 2
+    assert any(isinstance(f, BatchRejected) and f.notice.reason == "feedback_budget" for f in facts)
+    assert not any(isinstance(f, (ToolStarted, ToolRecorded)) for f in facts)
+
+
+def test_projected_requests_budget_for_every_recovery_guidance_state() -> None:
+    tools = registry()
+    host = 'Read the original "归档".'
+    template = AgentLoop.request_template_for(TaskInput(goal="work"), host, tools, recovery=True)
+    cap = len(json.dumps(template.instructions, ensure_ascii=False).encode())
+    variants = AgentLoop.recovery_feedback_instructions(host, tools)
+    assert template.instructions in variants
+    assert all(len(json.dumps(v, ensure_ascii=False).encode()) <= cap for v in variants)

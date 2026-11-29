@@ -21,11 +21,13 @@ from examples.m1_harness import load_dataset, load_environment
 from weavria.context import ContextBuildError, ContextCompilerConfig, validate_recovery_view
 from weavria.core import (
     FinishAction,
+    ModelStarted,
     ModelTurn,
     RecoverContext,
     RecoveryLimits,
     RecoveryRange,
     RecoveryResolved,
+    RunEnded,
     SessionRequest,
     SessionRunEvent,
     ToolBatch,
@@ -57,6 +59,7 @@ GOLD = {
 }
 WINDOW = 10240
 OUTPUT = 1024
+MODEL_CALLS = 7
 
 
 def materials() -> dict[str, str]:
@@ -194,6 +197,10 @@ class Outcome(BaseModel):
     recovery_statuses: tuple[str, ...]
     recovered_bytes: int
     model_requests: int
+    recovered_notices: int
+    recoveries_in_next_request: int
+    recoveries_on_last_call: tuple[str, ...]
+    end_reason: str
 
 
 async def trial(
@@ -204,6 +211,8 @@ async def trial(
     continuation: SessionModelProvider,
     *,
     window: int = WINDOW,
+    max_model_calls: int = MODEL_CALLS,
+    delivery_budget_guidance: bool = False,
 ) -> Outcome:
     prefix = CollectionPrefix(continuation)
     corpus = SnapshotCorpus(docs)
@@ -226,7 +235,8 @@ async def trial(
             window_tokens=window, output_tokens=OUTPUT, safety_tokens=128, policy="recent"
         ),
         context_recovery=RecoveryLimits(
-            schema_version=3,
+            schema_version=4 if delivery_budget_guidance else 3,
+            delivery_budget_guidance=delivery_budget_guidance,
             retention="chain",
             query_unit=unit,
             max_bytes_per_round=128,
@@ -236,7 +246,7 @@ async def trial(
         ),
         limits=RunLimits(
             max_tool_calls=2,
-            max_model_calls=7,
+            max_model_calls=max_model_calls,
             max_duration=120,
             max_model_duration=45,
             max_request_bytes=32000,
@@ -245,11 +255,31 @@ async def trial(
         await engine.create("audit")
         run = await engine.send("audit", goal)
         events = await engine.store.events("audit", limit=256)
-    notices = [
-        e.data.event.data.notice
-        for e in events
-        if isinstance(e.data, SessionRunEvent) and isinstance(e.data.event.data, RecoveryResolved)
-    ]
+    # 预编译和回取事件都不能证明模型收到原文。事件中的 ModelStarted 序号
+    # 对应探针观察的真实请求, 用每条成功回取的全部区间核对紧随其后的输入。
+    calls = delivered = 0
+    resolved: list[tuple[int, RecoveryResolved]] = []
+    end_reason = ""
+    for entry in events:
+        if not isinstance(entry.data, SessionRunEvent):
+            continue
+        data = entry.data.event.data
+        if isinstance(data, ModelStarted):
+            calls += 1
+        elif isinstance(data, RecoveryResolved):
+            resolved.append((calls, data))
+        elif isinstance(data, RunEnded):
+            end_reason = data.reason
+    if len(prefix.requests) != calls or not end_reason:
+        raise ValueError("model input probe does not match the run journal")
+    for ordinal, event in resolved:
+        if (
+            event.ranges
+            and ordinal < calls
+            and all(visible(prefix.requests[ordinal], part) for part in event.ranges)
+        ):
+            delivered += 1
+    notices = [event.notice for _, event in resolved]
     row = GOLD[group]
     part = citation_range(docs[ARCHIVE], row)
     package, version, digest = row.split("\t")
@@ -280,6 +310,12 @@ async def trial(
         recovery_statuses=tuple(n.status for n in notices),
         recovered_bytes=sum(n.recovered_bytes for n in notices),
         model_requests=len(prefix.requests),
+        recovered_notices=sum(n.status == "recovered" for n in notices),
+        recoveries_in_next_request=delivered,
+        recoveries_on_last_call=tuple(
+            e.notice.status for ordinal, e in resolved if ordinal == max_model_calls
+        ),
+        end_reason=end_reason,
     )
 
 
@@ -288,6 +324,16 @@ async def main() -> None:
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--pairs", type=int, choices=range(1, 6), default=1)
+    parser.add_argument(
+        "--compare-delivery-budget", action="store_true", help="固定按行回取, 比较交付预算提示开关"
+    )
+    parser.add_argument(
+        "--model-calls",
+        type=int,
+        choices=(4, MODEL_CALLS),
+        default=MODEL_CALLS,
+        help="四次决策只容纳两次固定读取、一次自主取证和一次提交",
+    )
     args = parser.parse_args()
     docs = await asyncio.to_thread(materials)
     model = load_dataset().model.model_copy(update={"output_tokens": OUTPUT})
@@ -302,10 +348,12 @@ async def main() -> None:
         with tempfile.TemporaryDirectory() as tmp:
             for pair in range(1, args.pairs + 1):
                 for i, group in enumerate(GOLD):
-                    order: tuple[Unit, Unit] = (
-                        ("passage", "line") if (pair + i) % 2 else ("line", "passage")
+                    arms: tuple[tuple[Unit, bool], ...] = (
+                        (("line", False), ("line", True))
+                        if args.compare_delivery_budget
+                        else (("passage", False), ("line", False))
                     )
-                    for unit in order:
+                    for unit, guided in arms if (pair + i) % 2 else reversed(arms):
                         offset = transport.calls if transport else 0
                         model_port = (
                             OpenAICompatibleSessionProvider(
@@ -315,7 +363,13 @@ async def main() -> None:
                             else OfflineLookup(group)
                         )
                         outcome = await trial(
-                            Path(tmp) / f"{pair}-{group}-{unit}.db", docs, group, unit, model_port
+                            Path(tmp) / f"{pair}-{group}-{unit}-{guided}.db",
+                            docs,
+                            group,
+                            unit,
+                            model_port,
+                            max_model_calls=args.model_calls,
+                            delivery_budget_guidance=guided,
                         )
                         print(
                             json.dumps(
@@ -323,6 +377,8 @@ async def main() -> None:
                                     pair=pair,
                                     group=group,
                                     unit=unit,
+                                    max_model_calls=args.model_calls,
+                                    delivery_budget_guidance=guided,
                                     **outcome.model_dump(),
                                     provider=transport.observations[offset:] if transport else [],
                                 )

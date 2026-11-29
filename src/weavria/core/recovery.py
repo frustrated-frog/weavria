@@ -19,10 +19,12 @@ class RecoveryLimits(BaseModel):
     """Run-wide control-round and original-value payload quotas."""
 
     model_config = ContractModel.model_config
-    schema_version: Literal[1, 2, 3] = 1
+    schema_version: Literal[1, 2, 3, 4] = 1
     retention: Literal["latest", "chain"] = "latest"
     # v3 固定查询候选的边界, 使重开运行时能重建相同索引。
     query_unit: Literal["passage", "line"] = "passage"
+    # v4 允许在决策请求中标明最后一次取证和最后一次提交的机会。
+    delivery_budget_guidance: bool = False
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -36,6 +38,8 @@ class RecoveryLimits(BaseModel):
             data.pop("retention", None)
         if self.schema_version < 3:
             data.pop("query_unit", None)
+        if self.schema_version < 4:
+            data.pop("delivery_budget_guidance", None)
         return data
 
     @model_validator(mode="after")
@@ -44,6 +48,8 @@ class RecoveryLimits(BaseModel):
             raise ValueError("chain retention requires recovery limits v2")
         if self.schema_version < 3 and self.query_unit != "passage":
             raise ValueError("line query units require recovery limits v3")
+        if self.schema_version < 4 and self.delivery_budget_guidance:
+            raise ValueError("delivery budget guidance requires recovery limits v4")
         return self
 
     max_rounds: int = Field(default=4, ge=1, le=32)

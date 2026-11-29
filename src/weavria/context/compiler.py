@@ -211,6 +211,7 @@ class SessionContextCompiler:
         synthesis_range: RecoveryRange | None = None,
         next_step_reserve_bytes: int = 0,
         feedback_reserve_floor_bytes: int = 0,
+        feedback_instruction_variants: tuple[str, ...] = (),
         _summary_probe: bool = False,
     ) -> CompiledSessionContext:
         """Compile accepted sources, raising on invalid identity or exhausted budgets.
@@ -674,6 +675,37 @@ class SessionContextCompiler:
                 raise ContextBuildError("transport sizer returned an invalid count")
             return size
 
+        # 变体来自宿主声明的有限说明集。提前固化各自的 JSON 字节数,
+        # 避免分配器每次试算时重复编码整份工具目录。
+        if len(feedback_instruction_variants) > 8:
+            raise ValueError("too many feedback instruction variants")
+        variants = {
+            text: len(json.dumps(text, ensure_ascii=False).encode())
+            for text in feedback_instruction_variants
+        }
+        current_instruction_bytes = (
+            len(json.dumps(base.instructions, ensure_ascii=False).encode()) if variants else 0
+        )
+
+        def feedback_ceiling(request: SessionRequest) -> int:
+            def bound_for(candidate: SessionRequest) -> int:
+                value = self.counter.request_byte_ceiling(
+                    self.config.input_tokens, request=candidate
+                )
+                if type(value) is not int or value < 0:
+                    raise ContextBuildError("token counter returned an invalid byte ceiling")
+                return min(max_request_bytes, value)
+
+            ceiling = bound_for(request)
+            for instructions, size in variants.items():
+                if instructions != request.current.instructions:
+                    alternate = request.current.model_copy(update={"instructions": instructions})
+                    bound = bound_for(request.model_copy(update={"current": alternate}))
+                    # 旧请求按固定系统指令计算上界。先扣掉各变体的真实字节,
+                    # 再换算成当前请求口径; 选择最紧的一种来准入未来反馈。
+                    ceiling = min(ceiling, bound - size + current_instruction_bytes)
+            return max(0, ceiling)
+
         def measure(selected: dict[int, int]) -> AllocationCost:
             request = render(selected)
             size = (
@@ -708,10 +740,7 @@ class SessionContextCompiler:
                 overhead = len(request.model_dump_json().encode()) - len(
                     request.current.model_dump_json().encode()
                 )
-                ceiling = self.counter.request_byte_ceiling(
-                    self.config.input_tokens,
-                    request=request,
-                )
+                ceiling = feedback_ceiling(request)
                 available = max(
                     0, min(max_request_bytes, ceiling) - overhead - envelope_growth - advice_reserve
                 )
@@ -907,6 +936,7 @@ class SessionContextCompiler:
                             recovery_ranges=prospective_ranges,
                             next_step_reserve_bytes=next_step_reserve_bytes,
                             feedback_reserve_floor_bytes=feedback_reserve_floor_bytes,
+                            feedback_instruction_variants=feedback_instruction_variants,
                             _summary_probe=True,
                         )
                         compaction_evaluations += probe.compilation.evaluations
@@ -995,12 +1025,7 @@ class SessionContextCompiler:
         if actual_tokens + padding + next_step_reserve_bytes + view_growth != cost.tokens:
             raise ContextBuildError("token counter changed within one compilation")
         overhead = len(encoded.encode()) - len(request.current.model_dump_json().encode())
-        ceiling = self.counter.request_byte_ceiling(
-            self.config.input_tokens,
-            request=request,
-        )
-        if type(ceiling) is not int or ceiling < 0:
-            raise ContextBuildError("token counter returned an invalid byte ceiling")
+        ceiling = feedback_ceiling(request)
         covered = coverage(units, selected)
         report_version = (
             19
