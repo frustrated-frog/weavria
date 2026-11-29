@@ -151,6 +151,7 @@ from .outcomes import (
     OutcomeRepairFeedbackProvider,
     OutcomeRepairStrategyProvider,
 )
+from .pinned_json import PinnedJsonFieldPolicy
 from .progress import NeedProgressEvaluator
 from .repair_selection import RepairSelection, select_repair_issues
 from .requirements import (
@@ -368,6 +369,7 @@ __all__ = [
     "OutcomeRepairStrategyProvider",
     "PatchNote",
     "PatchSource",
+    "PinnedJsonFieldPolicy",
     "ProposedTaskAction",
     "PublicCapabilityPolicy",
     "RepairSelection",
