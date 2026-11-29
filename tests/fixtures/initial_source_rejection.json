@@ -1,0 +1,138 @@
+{
+  "specification": {
+    "route": "execute",
+    "intent": "从归档中的 W17 发布、兼容性和测试登记资料核实两个候选组件，并据此提供生产升级建议。",
+    "goal": "输出一个 JSON 对象，以两个候选组件名为键；每项包含候选版本字符串 version、表示生产环境是否支持的布尔值 compatible、适用于发布门禁的测试回执编号 receipt，以及值为 upgrade 或 hold 的 decision。建议应以生产兼容性和适用门禁测试结果为依据；缺少支持或合格门禁证据时应保守地 hold。",
+    "information_needs": [
+      {
+        "description": "在归档 release.txt 中找出 W17 的两个候选组件名称及每个组件对应的候选版本字符串。",
+        "source": "external",
+        "freshness": "stable",
+        "required_fields": [
+          "/paths",
+          "/text"
+        ],
+        "capability_names": [
+          "search_snapshot",
+          "read_document"
+        ]
+      },
+      {
+        "description": "在归档 release.txt 中查明 W17 两个候选组件各自是否受生产环境支持。",
+        "source": "external",
+        "freshness": "stable",
+        "required_fields": [
+          "/paths",
+          "/text"
+        ],
+        "capability_names": [
+          "search_snapshot",
+          "read_document"
+        ]
+      },
+      {
+        "description": "在归档 test-register.csv 中查明适用于 W17 每个候选组件发布门禁的测试回执编号及其门禁结果是否合格，以确定建议 upgrade 或 hold。",
+        "source": "external",
+        "freshness": "stable",
+        "required_fields": [
+          "/paths",
+          "/text"
+        ],
+        "capability_names": [
+          "search_snapshot",
+          "read_document"
+        ]
+      }
+    ],
+    "capability_needs": [
+      {
+        "name": "search_snapshot",
+        "purpose": "在冻结归档中定位 release.txt 和 test-register.csv，以取得后续读取所需的文件路径。",
+        "necessity": "required"
+      },
+      {
+        "name": "read_document",
+        "purpose": "读取归档中的发布、生产兼容性和测试登记资料，核实组件版本、支持状态、适用回执及门禁结果。",
+        "necessity": "required"
+      }
+    ],
+    "completion_criteria": [
+      {
+        "kind": "response",
+        "description": "完成所请求的 JSON 对象：恰有两个候选组件作为键；每项包含 version 字符串、compatible 布尔值、适用的 receipt 编号和 upgrade 或 hold 的 decision。"
+      },
+      {
+        "kind": "capability_result",
+        "description": "Obtain the required result from search_snapshot",
+        "capability": "search_snapshot"
+      },
+      {
+        "kind": "capability_result",
+        "description": "Obtain the required result from read_document",
+        "capability": "read_document"
+      }
+    ]
+  },
+  "batches": [
+    {
+      "schema_version": 1,
+      "kind": "tool_batch",
+      "calls": [
+        {
+          "schema_version": 1,
+          "kind": "tool_call",
+          "call_id": "wvr-9e18a667f63dccfd8bd34df50f51cb9098f93711b154c710dc39418b5e56a673-0",
+          "tool_name": "search_snapshot",
+          "arguments": {
+            "query": "release"
+          }
+        },
+        {
+          "schema_version": 1,
+          "kind": "tool_call",
+          "call_id": "wvr-9e18a667f63dccfd8bd34df50f51cb9098f93711b154c710dc39418b5e56a673-1",
+          "tool_name": "search_snapshot",
+          "arguments": {
+            "query": "test-register"
+          }
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "kind": "tool_batch",
+      "calls": [
+        {
+          "schema_version": 1,
+          "kind": "tool_call",
+          "call_id": "wvr-5e278a4f217b2b64f8d9c8f1a6157a0f8ddf6a94e0ebaabbc0a250dbb6c66935-0",
+          "tool_name": "read_document",
+          "arguments": {
+            "path": "release.txt"
+          }
+        },
+        {
+          "schema_version": 1,
+          "kind": "tool_call",
+          "call_id": "wvr-5e278a4f217b2b64f8d9c8f1a6157a0f8ddf6a94e0ebaabbc0a250dbb6c66935-1",
+          "tool_name": "read_document",
+          "arguments": {
+            "path": "test-register.csv"
+          }
+        }
+      ]
+    }
+  ],
+  "artifact_digests": {
+    "wvr-9e18a667f63dccfd8bd34df50f51cb9098f93711b154c710dc39418b5e56a673-0": "6f20aa2ac05df826bc5693c11b2957885a80f821ac23d0aedfa4165368834902",
+    "wvr-9e18a667f63dccfd8bd34df50f51cb9098f93711b154c710dc39418b5e56a673-1": "3f45a987d24f95f2eef9b122963f31139e089e443637a582f80893eefbee6a00",
+    "wvr-5e278a4f217b2b64f8d9c8f1a6157a0f8ddf6a94e0ebaabbc0a250dbb6c66935-0": "ac3c2ee9b74126663853bc69609518aefa29d046e37b2cfdde142619034f4d12",
+    "wvr-5e278a4f217b2b64f8d9c8f1a6157a0f8ddf6a94e0ebaabbc0a250dbb6c66935-1": "ae4ad6bb39455602c6ef6f9a9da3e0d9148031051ec2ceb4d8d9a136105eab2b"
+  },
+  "candidate": {
+    "schema_version": 1,
+    "kind": "finish",
+    "output": "{\"ferrite\":{\"version\":\"2.4.1\",\"compatible\":true,\"receipt\":\"T-641\",\"decision\":\"upgrade\"},\"linden\":{\"version\":\"7.3.0\",\"compatible\":true,\"receipt\":\"T-643\",\"decision\":\"hold\"}}"
+  },
+  "candidate_digest": "d40bb4a9fa9362dbf803fb3d0e768aa3f284dda61d0b346522e7df1bc1404d52"
+}

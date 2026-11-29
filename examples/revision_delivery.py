@@ -247,6 +247,9 @@ async def run(args: argparse.Namespace) -> int:
     if compare_repair or compare_handoff:
         routes_by_arm["continuation"] = SNAPSHOT_ROUTES
     if compare_handoff:
+        # 首版也需要用定位结果关联随后取得的正文。两臂共用这个首版,
+        # 否则同一用户任务可能在复制会话之前就因跨回执的字段无法归属而失败。
+        routes_by_arm["initial"] = SNAPSHOT_ROUTES
         routes_by_arm[branch] = SNAPSHOT_ROUTES
     frozen = load_dataset()
     setting, budget = frozen.model, frozen.budgets
@@ -282,6 +285,11 @@ async def run(args: argparse.Namespace) -> int:
         "compare_located": compare_located,
         "compare_query_repair": compare_repair,
         "compare_source_reads": compare_handoff,
+        "located_reads_by_stage": {
+            arm: [route.model_dump(mode="json") for route in routes]
+            for arm, routes in routes_by_arm.items()
+            if arm in {"initial", "continuation", branch}
+        },
         "transport_timeout": budget.model_seconds,
         "implementation": implementation_identity(),
         "evaluation_sources": {

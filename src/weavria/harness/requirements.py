@@ -821,7 +821,7 @@ class EvidenceResolver:
     @property
     def version(self) -> str:
         strategies = ",".join(f"{item.key}@{item.version}" for item in self._extractors)
-        return f"evidence-resolver/9[{strategies}]"
+        return f"evidence-resolver/10[{strategies}]"
 
     async def resolve(
         self,
@@ -1539,8 +1539,14 @@ def _one_scope_covers(
     for binding in bindings:
         by_scope.setdefault(binding.scope_identity_sha256, []).append(binding)
     best_missing: tuple[str, ...] | None = None
+    required = set(required_fields)
+    absent_everywhere = required.copy()
+    fields_together = False
     for scoped in by_scope.values():
         covered = {address.json_pointer for item in scoped for address in item.addresses}
+        if len(by_scope) > 1:
+            absent_everywhere.difference_update(covered)
+            fields_together |= required.issubset(covered)
         declared_gaps = (field for item in scoped for field in item.missing_fields)
         missing = tuple(
             field
@@ -1558,6 +1564,10 @@ def _one_scope_covers(
                 missing = ("$proof",)
         if best_missing is None or len(missing) < len(best_missing):
             best_missing = missing
+    # 最近的范围仍缺这些字段, 但它们可能分别出现在别的来源。并集只用来解释
+    # 拒绝原因。取得资格的仍必须是上面同一范围中的回执, 包括结果与时效检查。
+    if best_missing and len(by_scope) > 1 and not absent_everywhere and not fields_together:
+        return False, tuple(dict.fromkeys((*best_missing, "$scope")))
     return False, best_missing if best_missing is not None else required_fields
 
 

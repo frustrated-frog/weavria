@@ -83,8 +83,9 @@ def test_cost_and_rereads_include_failed_attempts_and_exclude_replaced_files() -
     assert measures["total_tokens"] is None
 
 
+@pytest.mark.parametrize("compare_sources", [False, True])
 async def test_failed_first_turn_stays_in_denominator_and_cold_task_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compare_sources: bool
 ) -> None:
     # 在公开实验入口注入失败结果, 避免触网。两个独立任务都必须保留。
     setting = review.load_dataset().model
@@ -94,6 +95,9 @@ async def test_failed_first_turn_stays_in_denominator_and_cold_task_runs(
 
     async def fail(db: Path, **kwargs: Any) -> dict[str, object]:
         assert not kwargs["revised"]
+        assert kwargs["evidence"].located_reads == (
+            review.SNAPSHOT_ROUTES if compare_sources else ()
+        )
         return dict(
             status="preparation_failed",
             passed=False,
@@ -114,13 +118,15 @@ async def test_failed_first_turn_stays_in_denominator_and_cold_task_runs(
         compare_receipts=False,
         compare_located=False,
         compare_query_repair=False,
-        compare_source_reads=False,
+        compare_source_reads=compare_sources,
         case=None,
     )
     assert await review.run(args) == 1
     summaries = json.loads((out / "summary.json").read_text())
-    assert {row["case"] for row in summaries} == {"upgrade", "migration"}
-    assert all(set(row["stages"]) == {"initial", "cold"} for row in summaries)
+    expected_cases = {"editions"} if compare_sources else {"upgrade", "migration"}
+    assert {row["case"] for row in summaries} == expected_cases
+    expected_stages = {"initial"} if compare_sources else {"initial", "cold"}
+    assert all(set(row["stages"]) == expected_stages for row in summaries)
     assert all(row["pair_passed"] is False and row["stable_preserved"] is None for row in summaries)
     with pytest.raises(FileExistsError):
         await review.run(args)

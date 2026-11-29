@@ -434,11 +434,13 @@ async def test_progress_digest_advances_for_new_attributed_source_not_duplicate_
 
 
 @pytest.mark.parametrize("complete_second", [True, False])
+@pytest.mark.parametrize("extra", [(), ("/unit",)])
 async def test_resolver_does_not_join_fields_across_unrelated_action_scopes(
     complete_second: bool,
+    extra: tuple[str, ...],
 ) -> None:
     store, records = await _success_records()
-    requirement = _requirement(required_fields=("/value", "/source_time"))
+    requirement = _requirement(required_fields=("/value", "/source_time", *extra))
 
     ledger = await EvidenceResolver(
         (_ProgressiveExtractor(complete_second=complete_second),)
@@ -453,7 +455,8 @@ async def test_resolver_does_not_join_fields_across_unrelated_action_scopes(
 
     state = ledger.state_for(requirement.need_id)
     assert state.status is NeedStatus.PARTIAL
-    assert state.missing_fields
+    # /unit 从未出现时, 跨范围合并也补不齐字段, 不能把缺值误报为关联缺失。
+    assert state.missing_fields == ("/source_time", *(extra or ("$scope",)))
     assert len(state.evidence_binding_ids) == 2
 
 
