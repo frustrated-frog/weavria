@@ -1378,7 +1378,7 @@ class _AgentKernel:
                     recovery_guidance=guidance,
                 )
         required_call_ids = tuple(
-            dict.fromkeys((*self.state.feedback_call_ids, *required_call_ids))
+            dict.fromkeys((*self.state.required_context_calls, *required_call_ids))
         )
         task_observation = (
             self._task_observation

@@ -143,6 +143,7 @@ from .memory_sufficiency import (
     MemoryEvidencePolicy,
     ModelMemoryEvidenceAssessor,
 )
+from .memory_work import MemoryWorkPolicy
 from .outcome_contracts import CapabilityOutcome, CapabilityOutcomeDecision, OutcomeRepairIssue
 from .outcomes import (
     CapabilityOutcomeContext,
@@ -344,6 +345,7 @@ __all__ = [
     "MemoryReviewFeatures",
     "MemoryReviewer",
     "MemoryUpdateReport",
+    "MemoryWorkPolicy",
     "ModelCapabilityDiscovery",
     "ModelMemoryAnswerer",
     "ModelMemoryEvidenceAssessor",

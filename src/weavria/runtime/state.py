@@ -149,6 +149,7 @@ class RunState:
     recovery_ranges_json: tuple[str, ...] = ()
     recovery_seen_json: tuple[str, ...] = ()
     recovery_attempts: tuple[tuple[str, str], ...] = ()
+    reusable_call_ids: tuple[str, ...] = ()
 
     def undispatched_read_suffix(self) -> tuple[ToolCallAction, ...]:
         """Return calls to dispatch when available, retaining the original empty-tuple default."""
@@ -218,6 +219,12 @@ class RunState:
     @property
     def recovery_seen(self) -> tuple[RecoveryRange, ...]:
         return tuple(RecoveryRange.model_validate_json(p) for p in self.recovery_seen_json)
+
+    @property
+    def required_context_calls(self) -> tuple[str, ...]:
+        # 本轮工具反馈继续按原顺序交付。纠错期间额外保留已经验过的独立结果,
+        # 实际选材及事件重放都要检查相同集合及其真实依赖闭包。
+        return tuple(dict.fromkeys((*self.feedback_call_ids, *self.reusable_call_ids)))
 
     @property
     def control(self) -> ControlFeedback | None:
@@ -348,6 +355,7 @@ def reduce_event(state: RunState | None, event: JournalEvent) -> RunState:
             next_state,
             control_json=None,
             offered_call_json=None,
+            reusable_call_ids=(),
             finalization_json=None,
             progress_assessment_json=None,
             pending_progress_sequence=None,
@@ -423,7 +431,7 @@ def reduce_event(state: RunState | None, event: JournalEvent) -> RunState:
                 state.records[-1].exchange.action.call_id in selected,
                 "context omitted latest tool feedback",
             )
-        _require(set(state.feedback_call_ids) <= selected, "context omitted turn feedback")
+        _require(set(state.required_context_calls) <= selected, "context omitted turn feedback")
         manifest = data.delivery_manifest
         if manifest is not None:
             _require(
@@ -624,6 +632,7 @@ def _reduce_turn(
                 next_state,
                 phase=Phase.FINISH,
                 pending_json=decision.model_dump_json(),
+                reusable_call_ids=(),
                 control_json=None,
                 assessment_json=None,
                 progress_assessment_json=None,
@@ -1394,6 +1403,7 @@ def _reduce_control(
             assessment_json=None,
             verification_version=None,
             completion_repairs=state.completion_repairs + 1,
+            reusable_call_ids=assessment.decision.reusable_call_ids,
             last_completion_repair_sha256=repair_sha256,
             last_completion_frontier_sha256=frontier_sha256,
             feedback_call_ids=tuple(

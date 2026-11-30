@@ -327,7 +327,7 @@ class AdmissionNotice(BaseModel):
 
 class CompletionRepair(BaseModel):
     model_config = ContractModel.model_config
-    schema_version: Literal[1, 2] = 1
+    schema_version: Literal[1, 2, 3] = 1
     kind: Literal["repair"] = "repair"
     issue_codes: tuple[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")], ...] = Field(
         min_length=1, max_length=8
@@ -336,6 +336,10 @@ class CompletionRepair(BaseModel):
 
     json_object_fields: tuple[str, ...] = Field(default=(), exclude_if=lambda fields: not fields)
 
+    reusable_call_ids: tuple[Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")], ...] = Field(
+        default=(), max_length=3, exclude_if=lambda ids: not ids
+    )
+
     @field_validator("schema_version", mode="before")
     @classmethod
     def version_type(cls, value: object) -> object:
@@ -343,6 +347,10 @@ class CompletionRepair(BaseModel):
 
     @model_validator(mode="after")
     def validate_object_offer(self) -> Self:
+        if (self.schema_version == 3) != bool(self.reusable_call_ids) or len(
+            set(self.reusable_call_ids)
+        ) != len(self.reusable_call_ids):
+            raise ValueError("reusable evidence requires unique call IDs and repair v3")
         if self.schema_version == 2:
             if not can_offer_json_fields(self.json_object_fields):
                 raise ValueError("direct JSON repair needs bounded, unambiguous field names")
@@ -692,6 +700,10 @@ class CompletionAssessment(ContractModel):
     def validate_evidence(self) -> Self:
         if len(set(self.evidence_call_ids)) != len(self.evidence_call_ids):
             raise ValueError("completion evidence must be unique")
+        if isinstance(self.decision, CompletionRepair) and not set(
+            self.decision.reusable_call_ids
+        ) <= set(self.evidence_call_ids):
+            raise ValueError("reusable calls must have been read by the completion policy")
         return self
 
 
