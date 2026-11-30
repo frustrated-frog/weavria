@@ -37,6 +37,15 @@ from .live_provider import (
     summarize_samples,
     usage_from_payload,
 )
+from .partial_delivery import (
+    PartialDeliveryCase,
+    PartialDeliveryField,
+    PartialDeliveryFieldScore,
+    PartialDeliveryReference,
+    PartialDeliveryScore,
+    bind_partial_delivery,
+    summarize_partial_deliveries,
+)
 from .progress_control import (
     ProgressAttempt,
     ProgressAttemptResult,
@@ -110,6 +119,11 @@ __all__ = [
     "LiveProgressExperiment",
     "LiveProgressRun",
     "ModelCallSample",
+    "PartialDeliveryCase",
+    "PartialDeliveryField",
+    "PartialDeliveryFieldScore",
+    "PartialDeliveryReference",
+    "PartialDeliveryScore",
     "ProgressAttempt",
     "ProgressAttemptResult",
     "ProgressControlCase",
@@ -126,6 +140,7 @@ __all__ = [
     "RepairStrategy",
     "RepairTrial",
     "TokenUsage",
+    "bind_partial_delivery",
     "build_live_progress_experiment",
     "compare_fidelity",
     "compare_repair_trials",
@@ -142,6 +157,7 @@ __all__ = [
     "probe_request",
     "result_is_correct",
     "score_fidelity",
+    "summarize_partial_deliveries",
     "summarize_samples",
     "usage_from_payload",
 ]
