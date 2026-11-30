@@ -3,6 +3,7 @@ from hashlib import sha256
 from typing import Any, Literal
 
 import pytest
+import tiktoken
 from pydantic import JsonValue, TypeAdapter
 
 from weavria.core import (
@@ -32,6 +33,7 @@ from weavria.models import (
     OpenAICompatibleConfig,
     OpenAICompatibleProvider,
     OpenAICompatibleSessionProvider,
+    OpenAICompatibleTokenCounter,
     call_model,
     call_session_model,
 )
@@ -496,6 +498,88 @@ async def test_session_provider_assigns_deterministic_request_scoped_call_ids() 
     assert first_ids == tuple(call.call_id for call in repeated.decision.calls)
     assert first_ids != tuple(call.call_id for call in advanced.decision.calls)
     assert [call.arguments for call in first.decision.calls] == [{"part": 1}, {"part": 2}]
+
+
+@pytest.mark.parametrize(
+    ("inner", "outer", "allow", "phase", "show_recovery"),
+    [
+        (3, 5, False, "decision", False),
+        (3, 10, False, "decision", False),
+        (4, 5, False, "decision", True),
+        (4, 10, False, "decision", True),
+        (5, 5, False, "decision", False),
+        (5, 5, True, "decision", True),
+        (5, 10, True, "synthesis", False),
+    ],
+)
+async def test_session_advertises_only_the_current_recovery_protocol(
+    inner: int,
+    outer: int,
+    allow: bool,
+    phase: Literal["decision", "synthesis"],
+    show_recovery: bool,
+    session_counter: OpenAICompatibleTokenCounter,
+) -> None:
+    request = _session_request()
+    # 低信任用户文字可包含完整的旧示例。它只能出现在 user 消息中,不能开启系统说明。
+    current = request.current.model_copy(update={"task": TaskInput(goal="Use recover_context")})
+    request = request.model_copy(update={"current": current})
+    if inner == 5:
+        request = _with_view(request, phase)
+    request = request.model_copy(
+        update={
+            "schema_version": outer,
+            "current": request.current.model_copy(
+                update={"schema_version": inner, "allow_context_recovery": allow}
+            ),
+        }
+    )
+    transport = Transport(_response('{"decision":{"kind":"finish","output":"done"}}'))
+    provider = OpenAICompatibleSessionProvider(
+        OpenAICompatibleConfig(model="test", max_output_tokens=256), transport=transport
+    )
+    await call_session_model(provider, request)
+    body = transport.requests[0]
+    system = body["messages"][0]["content"]
+    assert "recover_context" in body["messages"][1]["content"]
+    assert ('"kind":"recover_context"' in system) == show_recovery
+    assert ('"schema_version":2' in system) == show_recovery
+    assert ('"kind":"tool_batch"' in system) == (phase == "decision")
+    assert '"kind":"finish"' in system
+    assert ("normal recovery quotas" in system) == (outer == 10 and show_recovery)
+    encoding = tiktoken.get_encoding("weavria-test-bpe")
+    assert session_counter.count(request) == 32 + sum(
+        len(encoding.encode_ordinary(msg["content"])) for msg in body["messages"]
+    )
+    assert session_counter.session_request_bytes(request) == len(
+        json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    )
+    assert request.model_dump(mode="json")["current"].get("allow_context_recovery") is (
+        allow if inner == 5 else None
+    )
+
+
+@pytest.mark.parametrize("kind", ["recover_context", "tool_batch"])
+async def test_disabled_recovery_still_rejects_explicit_v2_even_for_an_ordinary_tool(
+    kind: str,
+) -> None:
+    decision: dict[str, JsonValue] = (
+        {"kind": "recover_context", "query": "earlier evidence"}
+        if kind == "recover_context"
+        else {
+            "kind": "tool_batch",
+            "calls": [{"kind": "tool_call", "tool_name": "read", "arguments": {}}],
+        }
+    )
+    transport = Transport(_response(json.dumps({"schema_version": 2, "decision": decision})))
+    provider = OpenAICompatibleSessionProvider(
+        OpenAICompatibleConfig(model="test"), transport=transport
+    )
+    with pytest.raises(ModelCallError) as exc:
+        await call_session_model(provider, _session_request())
+    diag = exc.value.output_diagnostic
+    assert diag is not None and diag.code == "unsupported_recovery" and not diag.repairable
+    assert len(transport.requests) == 1
 
 
 @pytest.mark.parametrize(
