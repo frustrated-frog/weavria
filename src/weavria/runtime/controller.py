@@ -65,6 +65,13 @@ class TurnSettler(Protocol):
 
 
 @runtime_checkable
+class CommittedTurnSettler(TurnSettler, Protocol):
+    """结算超时时可同步证明已提交的任务版本和本 Run 回执数。"""
+
+    def has_settled_turn(self, task_revision: int, record_count: int) -> bool: ...
+
+
+@runtime_checkable
 class ProgressReplanAdvisor(Protocol):
     """Read committed task gaps only when an action needs reconsideration."""
 

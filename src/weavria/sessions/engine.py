@@ -844,6 +844,14 @@ class _SessionAdapter:
                 await self._store.run_records(self._session_id, self._run_id)
             )
 
+    def has_settled_turn(self, task_revision: int, record_count: int) -> bool:
+        # 这两个水位与 record_resolution 写入恢复点的条件一致。_refresh_semantics
+        # 只有在 SQLite 提交成功后才安装新头和计数,即使调用者已请求取消。
+        revision = (
+            self._semantic.version.task_revision if self._semantic else self._prepared_task_revision
+        )
+        return revision == task_revision and self._semantic_record_count == record_count
+
     def replan_needs(self, snapshot: SemanticSnapshot, tool_name: str) -> tuple[ReplanNeed, ...]:
         advisor = cast(
             Callable[[SemanticSnapshot, str], tuple[ReplanNeed, ...]] | None,

@@ -98,6 +98,7 @@ from weavria.core import (
     TaskUpdate,
     ToolBatch,
     ToolCallAction,
+    ToolExchange,
     ToolFailedObservation,
     ToolRecord,
     ToolRecorded,
@@ -143,6 +144,7 @@ from .completion import (
     finalization_prerequisites_met,
 )
 from .controller import (
+    CommittedTurnSettler,
     FinalizationPreparer,
     ProgressAssessor,
     ProgressReplanAdvisor,
@@ -219,6 +221,10 @@ type _DecisionPreparation = (
 
 class _ContextDependencyTimeout(TimeoutError):
     """A context backend timed out without consuming the Run's total deadline."""
+
+
+class _SettlementDeadlineExpired(TimeoutError):
+    """已接受的工具事实未能在收尾前归约到当前任务视图。"""
 
 
 class _DispatchDeadlineExpired(TimeoutError):
@@ -1014,6 +1020,10 @@ class _AgentKernel:
                 or isinstance(exc, _DispatchDeadlineExpired)
             ):
                 return await self._end(RunStatus.BUDGET_EXHAUSTED, "deadline")
+            if isinstance(exc, _SettlementDeadlineExpired):
+                return await self._end(
+                    RunStatus.BUDGET_EXHAUSTED, "finalization_settlement_timeout"
+                )
             if isinstance(exc, ContextTokenBudgetError):
                 return await self._end(RunStatus.BUDGET_EXHAUSTED, "context_tokens")
             if isinstance(exc, ContextCapacityError):
@@ -2457,29 +2467,55 @@ class _AgentKernel:
     async def _prepare_turn_settlement(
         self, revision: int, deadline: float
     ) -> ProgressAssessment | None:
+        if revision != self.state.task.revision:
+            return None
+        if isinstance(self._preparation, TurnSettler):
+            if not self._limits.finalization_model_calls:
+                await self._preparation.settle_turn(self.state.task)
+            else:
+                # 任务账本决定收尾时哪些证据可用。即使排队调用已跳过,也要给本批
+                # 事实一次归约机会。最多借用预留的四分之一,其余留给生成与验收。
+                allowance = min(
+                    self._finalization_reserve / 4, self._limits.max_completion_duration
+                )
+                settlement_deadline = deadline - self._finalization_reserve + allowance
+                remaining = self._remaining(settlement_deadline)
+                if remaining <= 0:
+                    raise _SettlementDeadlineExpired()
+                scope = asyncio.timeout(remaining)
+                try:
+                    async with scope:
+                        await self._preparation.settle_turn(self.state.task)
+                except TimeoutError:
+                    if not scope.expired():
+                        raise
+                if revision != self.state.task.revision:
+                    return None
+                if scope.expired() or self._remaining(settlement_deadline) <= 0:
+                    # SQLite 事务可能在超时触发后提交成功。核对已安装的水位,
+                    # 保留晚到的真实提交;回滚或尚未归约全部回执时关闭交付。
+                    if isinstance(self._preparation, CommittedTurnSettler) and (
+                        self._preparation.has_settled_turn(revision, len(self.state.records_json))
+                    ):
+                        return None
+                    raise _SettlementDeadlineExpired()
+
         if not self._limits.finalization_model_calls:
-            return await self._settle_and_assess_progress(revision)
+            return await self._assess_settled_progress(revision)
         exploration_seconds = self._remaining(deadline) - self._finalization_reserve
         if exploration_seconds <= 0:
             return None
         scope = asyncio.timeout(exploration_seconds)
         try:
             async with scope:
-                return await self._settle_and_assess_progress(revision)
+                return await self._assess_settled_progress(revision)
         except TimeoutError:
             if not scope.expired():
                 raise
-            # Tool records remain accepted; optional analysis cannot consume the
-            # time reserved for delivering them or publish a partial assessment.
+            # 可选的进展评估不占用收尾时间。收尾只读取已经提交的任务账本。
             return None
 
-    async def _settle_and_assess_progress(self, revision: int) -> ProgressAssessment | None:
-        # 状态归约是执行阶段,而不是可选评估器的副作用。两者共享探索期限,
-        # 取消后保留已接受的工具事实,下一次 prepare_turn 可补齐未完成的归约。
-        if revision != self.state.task.revision:
-            return None
-        if isinstance(self._preparation, TurnSettler):
-            await self._preparation.settle_turn(self.state.task)
+    async def _assess_settled_progress(self, revision: int) -> ProgressAssessment | None:
         if (
             self._progress_assessor is None
             or revision != self.state.task.revision
@@ -2539,9 +2575,6 @@ class _AgentKernel:
         )
 
         async def execute(call: ToolCallAction) -> None:
-            if self.state.task.revision != revision:
-                await self._accept(CallSkipped(call_id=call.call_id))
-                return
             await self._execute_call(
                 call,
                 deadline,
@@ -2584,27 +2617,55 @@ class _AgentKernel:
         feedback_envelope: FeedbackEnvelopeBound | None = None,
         allow_polling: bool = False,
     ) -> None:
-        remaining = self._remaining(deadline)
-        if remaining <= 0:
-            raise _DispatchDeadlineExpired("Run deadline expired before dispatch")
         owner = asyncio.current_task()
         cancellations = owner.cancelling() if owner is not None else 0
-        if not await self._accept(
-            ToolStarted(call_id=call.call_id), expected_revision=expected_revision
-        ):
-            await self._accept(CallSkipped(call_id=call.call_id))
-            return
-        record = await self._executor.execute(
-            call,
-            max_duration=remaining,
-            accepted_artifacts=accepted,
-            expected_identity=expected_identity,
-            feedback_envelope=feedback_envelope,
-            task_view=self._feedback_template.task_model_view
-            if self._feedback_template is not None
-            else None,
-            allow_polling=allow_polling,
-        )
+        # 派发与任务修订共享接受锁。等待另一个兄弟写日志时也会消耗预算,
+        # 因此在获得锁后判定这次调用是否仍可启动。
+        async with self._commit_lock:
+            if expected_revision is not None and self.state.task.revision != expected_revision:
+                await self._accept_locked(CallSkipped(call_id=call.call_id))
+                return
+            remaining = self._remaining(deadline)
+            if remaining <= 0:
+                if expected_revision is None or remaining + self._finalization_reserve <= 0:
+                    raise _DispatchDeadlineExpired("Run deadline expired before dispatch")
+                await self._accept_locked(
+                    CallSkipped(
+                        schema_version=2, call_id=call.call_id, reason="exploration_deadline"
+                    )
+                )
+                return
+            await self._accept_locked(ToolStarted(call_id=call.call_id))
+
+        # 写入 ToolStarted 本身可能耗尽探索窗口。此时已有一次派发尝试,
+        # 应结算为超时,不能改记为 skipped 或用写入前的旧预算执行后端。
+        remaining = self._remaining(deadline)
+        if remaining <= 0:
+            record = ToolRecord(
+                exchange=ToolExchange(
+                    action=call,
+                    observation=ToolFailedObservation(
+                        call_id=call.call_id,
+                        tool_name=call.tool_name,
+                        error=RunError(
+                            category=ErrorCategory.TIMEOUT,
+                            message="Dispatch deadline expired before tool execution",
+                        ),
+                    ),
+                )
+            )
+        else:
+            record = await self._executor.execute(
+                call,
+                max_duration=remaining,
+                accepted_artifacts=accepted,
+                expected_identity=expected_identity,
+                feedback_envelope=feedback_envelope,
+                task_view=self._feedback_template.task_model_view
+                if self._feedback_template is not None
+                else None,
+                allow_polling=allow_polling,
+            )
         self._check_cancel(owner, cancellations)
         await self._accept(ToolRecorded(record=record))
 

@@ -701,7 +701,8 @@ def _reduce_turn(
             data.call_id in calls
             and data.call_id not in settled
             and data.call_id not in state.active_call_ids
-            and state.task.revision == state.model_revision,
+            and state.task.revision == state.model_revision
+            and not state.skipped_call_ids,
             "tool does not match an undispatched current decision",
         )
         return replace(
@@ -781,10 +782,20 @@ def _reduce_turn(
         _require(
             data.call_id in calls
             and data.call_id not in settled
-            and data.call_id not in state.active_call_ids
-            and state.task.revision != state.model_revision,
-            "only obsolete undispatched calls can be skipped",
+            and data.call_id not in state.active_call_ids,
+            "only undispatched calls can be skipped",
         )
+        if data.reason == "task_changed":
+            _require(state.task.revision != state.model_revision, "task must be obsolete to skip")
+        else:
+            # 单调钟属于执行者。回放检查该时限事实只关闭当前已准入批次的剩余派发;
+            # 已启动的兄弟仍须逐个提交真实回执才能汇合。
+            _require(
+                state.journal_version >= 3
+                and state.admission is not None
+                and state.task.revision == state.model_revision,
+                "exploration deadline skip requires a current admitted batch",
+            )
         return replace(next_state, skipped_call_ids=(*state.skipped_call_ids, data.call_id))
     _require(
         state.journal_version < 3

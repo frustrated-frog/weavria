@@ -101,12 +101,25 @@ class TurnDecided(ContractModel):
     turn: ModelTurn
 
 
-class CallSkipped(ContractModel):
-    """A proposed call never dispatched after its task became obsolete."""
+class CallSkipped(BaseModel):
+    """记录从未派发的提案调用。v2 区分探索截止与原有的任务修订。"""
 
+    model_config = ContractModel.model_config
+    schema_version: Literal[1, 2] = 1
     kind: Literal["call_skipped"] = "call_skipped"
     call_id: NonBlankString
-    reason: Literal["task_changed"] = "task_changed"
+    reason: Literal["task_changed", "exploration_deadline"] = "task_changed"
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def validate_version_type(cls, value: object) -> object:
+        return ContractModel.validate_version_type(value)
+
+    @model_validator(mode="after")
+    def validate_reason(self) -> Self:
+        if (self.schema_version == 2) != (self.reason == "exploration_deadline"):
+            raise ValueError("exploration deadline skips require schema version 2")
+        return self
 
 
 class TurnSettled(ContractModel):

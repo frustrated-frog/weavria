@@ -7,10 +7,12 @@ from pydantic import BaseModel, Field
 from weavria.artifacts import ArtifactSnapshot, InMemoryArtifactStore
 from weavria.context import ControlContextBuilder, ControlEvidencePlan, EvidenceContextBuilder
 from weavria.core import (
+    CallSkipped,
     CompletionAccept,
     CompletionChecked,
     CompletionDecision,
     CompletionRepair,
+    ControlEvent,
     ControlFeedback,
     ControlRequest,
     ErrorCategory,
@@ -27,7 +29,9 @@ from weavria.core import (
     TaskObservation,
     ToolBatch,
     ToolCallAction,
+    ToolFailedObservation,
     ToolRecord,
+    ToolStarted,
     TurnFeedback,
     minimum_exchange,
 )
@@ -48,12 +52,17 @@ from weavria.harness import (
 from weavria.models import FakeControlProvider, FakeModelProvider
 from weavria.runtime import (
     AgentLoop,
+    Clock,
     CompletionContext,
     CompletionPolicy,
+    EventAcceptanceError,
     FinalizationAssessment,
     FinalizationPolicy,
     LayeredCompletionPolicy,
+    RunJournal,
     RunLimits,
+    SystemClock,
+    ToolScheduling,
     TurnPreparation,
     TurnPreparer,
     reduce_event,
@@ -98,12 +107,16 @@ async def setup(
     context_builder: ControlContextBuilder | None = None,
     preparation: TurnPreparer | None = None,
     finalization: FinalizationPolicy | None = None,
+    tools: ToolRegistry | None = None,
+    scheduling: ToolScheduling | None = None,
+    clock: Clock | None = None,
+    journal: RunJournal | None = None,
 ) -> tuple[AgentLoop, FakeControlProvider]:
     async def read(arguments: Input, context: ToolContext) -> Output:
         return Output(value=arguments.key)
 
     names = ("read", "deliver") if required_action else ("read",)
-    tools = ToolRegistry(
+    tools = tools or ToolRegistry(
         tuple(
             TypedTool(
                 name=name,
@@ -179,6 +192,9 @@ async def setup(
         finalization=finalization or NeedFinalizationPolicy(EvidenceResolver((RecordEvidence(),))),
         context_builder=context_builder,
         preparation=preparation,
+        scheduling=scheduling,
+        clock=clock,
+        journal=journal,
     )
     return agent, provider
 
@@ -1023,3 +1039,232 @@ async def test_publication_precondition_at_time_reserve_retains_the_read() -> No
     assert isinstance(ended, RunEnded) and ended.reason == "finalization_prerequisite_time_reserve"
     assert len(provider.requests) == len(agent.state.records) == 1
     assert agent.state.records[0].artifact is not None
+
+
+class ClockWithOffset(SystemClock):
+    elapsed = 0.0
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+
+@pytest.mark.parametrize("deadline", ["reserve", "hard", "wall_clock"])
+async def test_queued_calls_do_not_discard_fast_sibling_at_exploration_deadline(
+    deadline: str,
+) -> None:
+    clock = ClockWithOffset()
+    finished = asyncio.Event()
+    invoked: list[str] = []
+
+    async def read_source(args: Input, ctx: ToolContext) -> Output:
+        invoked.append(args.key)
+        if args.key == "slow":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # 慢调用由真实工具超时取消。把单调钟移到探索或父期限之后,
+                # 可精确重现最后一个并行组结束时仍有排队调用的现场。
+                clock.elapsed = 12 if deadline == "hard" else 6
+                finished.set()
+        return Output(value=args.key)
+
+    tools = ToolRegistry(
+        tuple(
+            TypedTool(
+                name=name,
+                version="1",
+                description="Read source",
+                input_type=Input,
+                output_type=Output,
+                execute=read_source,
+                timeout_seconds=10 if deadline == "wall_clock" else 0.08,
+            )
+            for name in ("read", "queued")
+        )
+    )
+    calls = tuple(
+        ToolCallAction(call_id=key, tool_name=name, arguments={"key": key})
+        for key, name in (
+            ("fast", "read"),
+            ("slow", "read"),
+            ("late", "queued"),
+            ("last", "queued"),
+        )
+    )
+    agent, provider = await setup(
+        (
+            ModelTurn(decision=ToolBatch(calls=calls)),
+            finish("fast confirmed; other sources unknown"),
+        ),
+        fields=("/value", "/details/extra"),
+        tools=tools,
+        clock=SystemClock() if deadline == "wall_clock" else clock,
+        scheduling=ToolScheduling(2, frozenset({"read"})),
+        limits=RunLimits(
+            max_duration=2 if deadline == "wall_clock" else 10,
+            max_request_bytes=24000,
+            finalization_model_calls=1,
+            finalization_seconds=5,
+            max_completion_duration=1,
+        ),
+    )
+    result = await agent.execute()
+    assert finished.is_set() and sorted(invoked) == ["fast", "slow"]
+    assert agent.state.tool_calls == 2
+    assert [e.data.call_id for e in agent.events if isinstance(e.data, ToolStarted)] == [
+        "fast",
+        "slow",
+    ]
+    fast, slow = agent.state.records
+    assert fast.artifact and isinstance(slow.exchange.observation, ToolFailedObservation)
+    assert slow.exchange.observation.error.category is ErrorCategory.TIMEOUT
+    if deadline == "hard":
+        assert result.status is RunStatus.BUDGET_EXHAUSTED and result.output is None
+        assert len(provider.requests) == 1
+        return
+    assert result.status is RunStatus.COMPLETED
+    assert result.task_outcome == "unverifiable"
+    assert agent.state.finalization and agent.state.finalization.mode == "limited"
+    assert agent.state.finalization.evidence_call_ids == ("fast",)
+    feedback = provider.requests[-1].feedback
+    assert feedback and [(c.call_id, c.status) for c in feedback.calls] == [
+        ("fast", "succeeded"),
+        ("slow", "failed"),
+        ("late", "skipped"),
+        ("last", "skipped"),
+    ]
+    skipped = [e.data for e in agent.events if isinstance(e.data, CallSkipped)]
+    assert [(item.call_id, item.reason) for item in skipped] == [
+        ("late", "exploration_deadline"),
+        ("last", "exploration_deadline"),
+    ]
+    replayed = None
+    for e in agent.events:
+        if replayed and isinstance(e.data, CallSkipped) and e.data.call_id == "last":
+            with pytest.raises(EventAcceptanceError):
+                reduce_event(replayed, e.model_copy(update={"data": ToolStarted(call_id="last")}))
+            with pytest.raises(EventAcceptanceError):
+                reduce_event(
+                    replayed,
+                    e.model_copy(update={"data": e.data.model_copy(update={"call_id": "late"})}),
+                )
+        replayed = reduce_event(replayed, e)
+    assert replayed == agent.state
+
+
+@pytest.mark.parametrize("failure", ["timeout", "dependency", "cancel"])
+async def test_uncommitted_settlement_prevents_synthesis(failure: str) -> None:
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    class Settler:
+        async def prepare_turn(self, task: TaskInput) -> TurnPreparation:
+            return TurnPreparation(task.revision, 24_000)
+
+        async def settle_turn(self, task: TaskInput) -> None:
+            started.set()
+            try:
+                if failure == "dependency":
+                    raise TimeoutError("storage failure")
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    agent, provider = await setup(
+        (read(), finish("must not run")),
+        preparation=Settler(),
+        limits=RunLimits(
+            max_duration=0.6,
+            finalization_seconds=0.3,
+            finalization_model_calls=1,
+            max_completion_duration=0.05,
+            max_request_bytes=24000,
+        ),
+    )
+    work = asyncio.create_task(agent.execute())
+    await asyncio.wait_for(started.wait(), 1)
+    if failure == "cancel":
+        work.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await work
+    else:
+        await work
+    ended = agent.events[-1].data
+    assert isinstance(ended, RunEnded)
+    assert (
+        ended.reason
+        == {
+            "timeout": "finalization_settlement_timeout",
+            "dependency": "dependency_timeout",
+            "cancel": "cancelled",
+        }[failure]
+    )
+    assert closed.is_set() and len(provider.requests) == 1 and agent.state.records[0].artifact
+    assert not agent.state.finalization
+
+
+async def test_start_commit_that_exhausts_exploration_does_not_enter_the_backend() -> None:
+    clock = ClockWithOffset()
+    invoked: list[str] = []
+
+    class SlowStart:
+        async def append(self, event: ControlEvent) -> None:
+            if isinstance(event.data, ToolStarted) and event.data.call_id == "delayed":
+                await asyncio.sleep(0)
+                clock.elapsed = 6
+
+    async def run(args: Input, ctx: ToolContext) -> Output:
+        invoked.append(args.key)
+        return Output(value=args.key)
+
+    calls = tuple(
+        ToolCallAction(call_id=key, tool_name="read", arguments={"key": key})
+        for key in ("fast", "delayed", "late")
+    )
+    tools = ToolRegistry(
+        (
+            TypedTool(
+                name="read",
+                version="1",
+                description="Read manifest",
+                input_type=Input,
+                output_type=Output,
+                execute=run,
+            ),
+        )
+    )
+    agent, _ = await setup(
+        (ModelTurn(decision=ToolBatch(calls=calls)), finish("Only fast is available")),
+        fields=("/value", "/details/extra"),
+        tools=tools,
+        clock=clock,
+        journal=SlowStart(),
+        limits=RunLimits(
+            max_duration=10,
+            finalization_seconds=5,
+            finalization_model_calls=1,
+            max_request_bytes=24000,
+        ),
+    )
+    result = await agent.execute()
+    assert result.status is RunStatus.COMPLETED and invoked == ["fast"]
+    assert agent.state.tool_calls == 2
+    committed = agent.state.records[-1]
+    assert committed.exchange.action.call_id == "delayed"
+    assert isinstance(committed.exchange.observation, ToolFailedObservation)
+    assert committed.exchange.observation.error.category is ErrorCategory.TIMEOUT
+    assert committed.authorization is None and committed.artifact is None
+    assert [e.data.call_id for e in agent.events if isinstance(e.data, CallSkipped)] == ["late"]
+
+
+def test_deadline_skip_is_a_versioned_wire_fact() -> None:
+    old = CallSkipped(call_id="a")
+    assert CallSkipped.model_validate_json(old.model_dump_json()).model_dump() == {
+        "schema_version": 1,
+        "kind": "call_skipped",
+        "reason": "task_changed",
+        "call_id": "a",
+    }
+    with pytest.raises(ValueError):
+        CallSkipped(call_id="a", reason="exploration_deadline")
+    with pytest.raises(ValueError):
+        CallSkipped(schema_version=2, call_id="a")

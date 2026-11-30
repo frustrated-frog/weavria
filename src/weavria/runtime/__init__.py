@@ -11,6 +11,7 @@ from .completion import (
     NoVerification,
 )
 from .controller import (
+    CommittedTurnSettler,
     FinalizationPreparer,
     ProgressAssessor,
     TurnPreparation,
@@ -73,6 +74,7 @@ __all__ = [
     "AllowAllActionInterventionPolicy",
     "Clock",
     "CommittedFinalizationPrerequisite",
+    "CommittedTurnSettler",
     "CompletionContext",
     "CompletionPolicy",
     "EventAcceptanceError",
