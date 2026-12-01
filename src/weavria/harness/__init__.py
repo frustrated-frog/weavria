@@ -144,6 +144,7 @@ from .memory_sufficiency import (
     ModelMemoryEvidenceAssessor,
 )
 from .memory_work import MemoryWorkPolicy
+from .opening_reads import OpeningReadPlanner
 from .outcome_contracts import CapabilityOutcome, CapabilityOutcomeDecision, OutcomeRepairIssue
 from .outcomes import (
     CapabilityOutcomeContext,
@@ -365,6 +366,7 @@ __all__ = [
     "ObligationCoverage",
     "ObligationSource",
     "ObligationVerdict",
+    "OpeningReadPlanner",
     "OriginalRequestAnchor",
     "OutcomeRepairFeedbackProvider",
     "OutcomeRepairIssue",

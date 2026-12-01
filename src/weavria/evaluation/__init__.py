@@ -44,6 +44,7 @@ from .partial_delivery import (
     PartialDeliveryReference,
     PartialDeliveryScore,
     bind_partial_delivery,
+    decode_partial_delivery,
     summarize_partial_deliveries,
 )
 from .progress_control import (
@@ -144,6 +145,7 @@ __all__ = [
     "build_live_progress_experiment",
     "compare_fidelity",
     "compare_repair_trials",
+    "decode_partial_delivery",
     "evaluate_action_interventions",
     "evaluate_action_value_policy",
     "evaluate_capability_discovery",

@@ -10,6 +10,9 @@ class TaskModelProjector(Protocol):
 
     Progress, accepted-source versions and phase may change. A view is a model input,
     never an authority to execute tools or accept completion.
+
+    投影器可通过稳定字符串 resume_version 把影响决策的配置绑定到会话续跑。
+    缺省或 None 沿用已有的恢复配置表示。
     """
 
     @property

@@ -44,6 +44,9 @@ class HarnessConfig:
     # 显式策略同时固定检索单位与回取额度, 供运行落盘并在续跑时校验。
     recovery_limits: RecoveryLimits | None = None
 
+    # 按声明字段规划首批独立读取,由 Runtime 的实际调用额度限制宽度。
+    plan_opening_reads: bool = False
+
     def __post_init__(self) -> None:
         if not self.configuration_id.strip() or len(self.configuration_id) > 128:
             raise ValueError("configuration ID must be nonblank and at most 128 characters")
@@ -57,6 +60,7 @@ class HarnessConfig:
             self.work_recheck,
             self.work_material_handoff,
             self.source_read_handoff,
+            self.plan_opening_reads,
             self.read_retry_experience,
             self.read_retry_feedback,
         ):
@@ -64,6 +68,8 @@ class HarnessConfig:
                 raise ValueError("Harness feature switches must be booleans")
         if self.task_understanding and self.adaptive_capabilities and not self.project_task_view:
             raise ValueError("adaptive capabilities require task model projection")
+        if self.plan_opening_reads and not (self.task_understanding and self.project_task_view):
+            raise ValueError("opening reads require task understanding and projection")
         if self.source_read_handoff and not (self.task_understanding and self.project_task_view):
             raise ValueError("source read handoff requires task understanding and projection")
         if self.working_records and not self.task_understanding:

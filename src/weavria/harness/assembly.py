@@ -65,6 +65,7 @@ from .memory_query_expansion import ModelMemoryQueryExpander
 from .memory_refinement import MemoryRefinementPolicy
 from .memory_session import SessionMemoryBinding, SessionMemoryIngestor
 from .memory_sufficiency import MemoryEvidenceAssessor
+from .opening_reads import OpeningReadPlanner
 from .outcomes import CapabilityOutcomeResolver, CapabilityOutcomeVerifier
 from .requirements import EvidenceExtractor, EvidenceResolver
 from .session import TaskAwareSessionPreparer
@@ -288,6 +289,8 @@ class AgentHarness:
             evidence is not None or preparation_context is not None
         ):
             raise ValueError("evidence and preparation context require task understanding")
+        if task_model_projector is not None and config.plan_opening_reads:
+            raise ValueError("custom task projectors must configure their own opening reads")
         if task_model_projector is not None and not (
             config.task_understanding and config.project_task_view
         ):
@@ -403,6 +406,11 @@ class AgentHarness:
                     compact_work_summary=config.context.work_summary_compaction,
                     material_handoff=config.work_material_handoff,
                     source_read_handoff=config.source_read_handoff,
+                    opening_reads=OpeningReadPlanner(
+                        tools, max_reads=min(2, config.limits.max_tool_calls)
+                    )
+                    if config.plan_opening_reads
+                    else None,
                 )
                 if config.task_understanding and config.project_task_view
                 else None

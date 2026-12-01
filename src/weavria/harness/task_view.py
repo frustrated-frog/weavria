@@ -24,6 +24,7 @@ from .context import (
 )
 from .continuation_evidence import requirement_digest
 from .located_read import repair_choices
+from .opening_reads import OpeningReadPlanner
 from .outcomes import capability_outcome_scope
 from .requirements import EvidenceProbe, InformationRequirement, NeedStatus, load_need_ledger
 from .understanding import load_task_frame
@@ -70,8 +71,10 @@ class TaskModelViewProjector:
 
     version = "task-model-view/14"
     working_records_version = 1
+    resume_version: str | None = None
     # 既有自定义投影器可能独立初始化并复用 project。此可选行为须显式开启。
     _source_read_handoff = False
+    _opening_reads: OpeningReadPlanner | None = None
 
     def __init__(
         self,
@@ -79,16 +82,22 @@ class TaskModelViewProjector:
         compact_work_summary: bool = False,
         material_handoff: bool = False,
         source_read_handoff: bool = False,
+        opening_reads: OpeningReadPlanner | None = None,
     ) -> None:
         self._compact_work_summary = compact_work_summary
         self._material_handoff = material_handoff
         self._source_read_handoff = source_read_handoff
+        self._opening_reads = opening_reads
         if compact_work_summary:
             self.version = "task-model-view/15"
         if material_handoff:
             self.version += "+material-handoff/1"
         if source_read_handoff:
             self.version += "+source-read-handoff/1"
+
+        if opening_reads is not None:
+            self.version += "+" + opening_reads.version
+            self.resume_version = self.version
 
     def project(
         self,
@@ -300,6 +309,21 @@ class TaskModelViewProjector:
                 "has a selected term and material is missing, read the full returned identifier."
             )
         progress_payload: dict[str, JsonValue] = {"needs": progress}
+        opening_active = bool(self._opening_reads and task.json_object_fields)
+        if (
+            opening_active
+            and self._opening_reads is not None
+            and phase == "decision"
+            and version.semantic_sequence == 1
+            and task.revision == 1
+            and frame.specification.route == "execute"
+            and snapshot.work_status == "active"
+        ):
+            names = self._opening_reads.select(
+                task.json_object_fields, frame.requirements, snapshot.visible_tool_names
+            )
+            if names:
+                progress_payload["suggested_opening_reads"] = list(names)
         source_handoff = self._source_read_handoff and any(
             n.located_read for n in frame.requirements
         )
@@ -411,6 +435,8 @@ class TaskModelViewProjector:
             )
             + (MAX_WORK_BYTES + 32 if work is not None else 0)
             + (MATERIAL_HINT_BYTES if handoff_active else 0)
+            # 最多两个 128 字节的 ASCII 工具名。整个任务修订预留同样空间。
+            + (300 if opening_active else 0)
             + (SOURCE_READ_HINT_BYTES if source_handoff else 0),
             max_instruction_bytes=max_instruction_bytes,
         )

@@ -1465,6 +1465,18 @@ class SessionEngine:
                     "completion_version": self._completion.version
                     if self._completion
                     else "none/1",
+                    # 会改变首轮行动建议的投影器可绑定配置身份。旧投影器延续原有配置,
+                    # SQLite 续跑时对完整配置的比较会拒绝换用不同策略。
+                    **(
+                        {"task_model_projector_version": projector_version}
+                        if (
+                            projector_version := getattr(
+                                self._task_model_projector, "resume_version", None
+                            )
+                        )
+                        is not None
+                        else {}
+                    ),
                     "task_preparation_version": self._task_preparation.version
                     if self._task_preparation
                     else "none/1",

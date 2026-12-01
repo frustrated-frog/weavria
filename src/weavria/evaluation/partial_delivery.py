@@ -123,7 +123,8 @@ def _unique_strings(pairs: list[tuple[str, object]]) -> dict[str, str]:
     return values
 
 
-def _answer_values(output: str, allowed: set[str]) -> dict[str, str]:
+def decode_partial_delivery(output: str, allowed: set[str]) -> dict[str, str]:
+    """解析不超过 64 KiB 的扁平字符串对象。容许漏键,拒绝重复键及未声明字段。"""
     if len(output) > 65536 or len(output.encode()) > 65536:
         raise ValueError("candidate exceeds 64 KiB")
     parsed: object = json.loads(output, object_pairs_hook=_unique_strings)
@@ -165,7 +166,7 @@ class PartialDeliveryReference:
             values = (
                 {}
                 if output is None
-                else _answer_values(output, {key for key, _, _ in self._fields})
+                else decode_partial_delivery(output, {key for key, _, _ in self._fields})
             )
         except (ValueError, RecursionError):
             status = "invalid_output"
