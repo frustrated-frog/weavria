@@ -48,6 +48,7 @@ from weavria.core import (
     ModelTurn,
     PendingClarification,
     ProgressAssessment,
+    ProgressNotice,
     RecoverContext,
     RecoveryLimits,
     RecoveryRange,
@@ -86,6 +87,7 @@ from weavria.runtime import (
     RootBudget,
     RunLimits,
     SemanticReadRetry,
+    SettledReadProjector,
     SystemClock,
     TaskModelProjector,
     ToolScheduling,
@@ -217,11 +219,13 @@ class _SessionAdapter:
         settled_records: int = 0,
         extensions: RunExtensions | None = None,
         *,
+        max_tool_calls: int,
         read_feedback_policy: ToolPolicy | None,
         read_feedback_timeout: float,
     ) -> None:
         self._read_feedback_policy = read_feedback_policy
         self._read_feedback_timeout = read_feedback_timeout
+        self._max_tool_calls = max_tool_calls
         self._extensions = extensions
         self._provider, self._budget = provider, budget
         self._store, self._run_id = store, run_id
@@ -536,7 +540,9 @@ class _SessionAdapter:
             feedback_reserve_floor_bytes=feedback_reserve_floor_bytes,
         )
 
-    def _project_model_request(self, base: ControlRequest, *, finalizing: bool) -> ControlRequest:
+    def _project_model_request(
+        self, base: ControlRequest, *, finalizing: bool, records: tuple[ToolRecord, ...] = ()
+    ) -> ControlRequest:
         if self._task_model_projector is None:
             return base
         if self._semantic is None:
@@ -547,6 +553,29 @@ class _SessionAdapter:
             phase="synthesis" if finalizing else "decision",
             max_instruction_bytes=self._max_instruction_bytes,
         )
+        # 初始模板只有容量预留。实发决策使用当前 Run 的完整已接受记录,与任务账本
+        # 的结算水位及模型将收到的反馈对齐。额度按实际尝试数计算,包括失败读取。
+        feedback = base.feedback
+        if (
+            not finalizing
+            and (
+                base.control is None
+                or (
+                    isinstance(base.control, ProgressNotice)
+                    and base.control.recommended_action not in ("stop", "verify")
+                )
+            )
+            and self._max_tool_calls == 2
+            and self._semantic_record_count == len(records) == 1
+            and feedback is not None
+            and feedback.task_revision == base.task.revision
+            and len(feedback.calls) == 1
+            and feedback.calls[0].call_id == records[0].exchange.action.call_id
+            and isinstance(self._task_model_projector, SettledReadProjector)
+        ):
+            view = self._task_model_projector.after_settled_read(
+                view, base.task, self._semantic, records[0]
+            )
         if view.projector_version != self._task_model_projector.version:
             raise ValueError("model view version does not match its configured projector")
         if view.phase != ("synthesis" if finalizing else "decision"):
@@ -674,7 +703,7 @@ class _SessionAdapter:
         # 阶段属于本次构建,不能由上次 prepare 留下的状态推断。提前收尾预编译
         # 可能因证据交付不足退回决策,因此这里也不能把阶段安装成持久缓存。
         finalizing = phase == "synthesis"
-        base = self._project_model_request(base, finalizing=finalizing)
+        base = self._project_model_request(base, finalizing=finalizing, records=records)
         task = base.task
         run_id = self._run_id
         projector = cast(
@@ -1745,6 +1774,7 @@ class SessionEngine:
                 self._context_source,
                 support_tools,
                 extensions=mounted,
+                max_tool_calls=self._limits.max_tool_calls,
                 read_feedback_policy=feedback_policy,
                 read_feedback_timeout=self._limits.max_intervention_duration,
                 # 部分批次的回执尚未归约到语义头。全批结算时一次处理 A/B/C。

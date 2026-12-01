@@ -19,6 +19,7 @@ from examples.m1_harness import load_dataset, load_environment
 from weavria.context import ContextCompilerConfig
 from weavria.core import (
     ContextSelected,
+    ErrorCategory,
     FinishAction,
     ModelResponse,
     ModelTurn,
@@ -27,6 +28,7 @@ from weavria.core import (
     ToolBatch,
     ToolCallAction,
     ToolExchange,
+    ToolFailedObservation,
     ToolRecorded,
     ToolSucceededObservation,
     task_view_digest,
@@ -48,8 +50,9 @@ from weavria.models import (
     SessionModelProvider,
 )
 from weavria.runtime import RunLimits
-from weavria.tools import ToolContext, ToolRegistry, TypedTool
+from weavria.tools import ToolContext, ToolFault, ToolRegistry, TypedTool
 
+type ReadScenario = Literal["healthy", "reader_fault", "source_outage"]
 type Arm = Literal["fixed", "unaided", "planned"]
 COMMIT = "7fca479"
 FIXED = ("read_project", "read_lock")
@@ -83,10 +86,17 @@ def blob(name: str) -> bytes:
     )
 
 
-def registry() -> ToolRegistry:
-    async def manifest(_: Empty, ctx: ToolContext) -> Manifest:
+def registry(scenario: ReadScenario | None = None) -> ToolRegistry:
+    async def project_copy(_: Empty, ctx: ToolContext) -> Manifest:
+        if scenario == "source_outage":
+            raise ToolFault(ErrorCategory.SOURCE_UNAVAILABLE, "Project source unavailable")
         data = tomllib.loads((await asyncio.to_thread(blob, "pyproject.toml")).decode())["project"]
         return Manifest(project_version=data["version"], requires_python=data["requires-python"])
+
+    async def manifest(args: Empty, ctx: ToolContext) -> Manifest:
+        if scenario == "reader_fault":
+            raise ToolFault(ErrorCategory.TOOL_FAILURE, "Project reader failed")
+        return await project_copy(args, ctx)
 
     async def lock(_: Empty, ctx: ToolContext) -> Lock:
         data = tomllib.loads((await asyncio.to_thread(blob, "uv.lock")).decode())
@@ -96,6 +106,25 @@ def registry() -> ToolRegistry:
         value = (await asyncio.to_thread(blob, ".python-version")).decode().strip()
         return Interpreter(interpreter_version=value)
 
+    # 两个入口读取同一份冻结清单。局部故障只影响主入口,来源级故障同时影响两者。
+    alternate = (
+        (
+            TypedTool(
+                name="read_project_copy",
+                version="1",
+                description="Read the project manifest via another reader on the same source",
+                input_type=Empty,
+                output_type=Manifest,
+                execute=project_copy,
+                source_group="project",
+                feedback_delivery="complete",
+                feedback_bound_version="frozen-file/1",
+                feedback_data_bound=lambda _args, _bounds: 128,
+            ),
+        )
+        if scenario
+        else ()
+    )
     return ToolRegistry(
         (
             TypedTool(
@@ -105,10 +134,12 @@ def registry() -> ToolRegistry:
                 input_type=Empty,
                 output_type=Manifest,
                 execute=manifest,
+                source_group="project" if scenario else None,
                 feedback_delivery="complete",
                 feedback_bound_version="frozen-file/1",
                 feedback_data_bound=lambda _args, _bounds: 128,
             ),
+            *alternate,
             TypedTool(
                 name="read_interpreter",
                 version="1",
@@ -152,20 +183,57 @@ def visible_results(request: SessionRequest) -> dict[str, dict[str, str]]:
 class Driver:
     capabilities = ModelCapabilities(tool_calls=True, multi_tool_calls=True)
 
-    def __init__(self, arm: Arm, live: SessionModelProvider | None):
-        self.arm, self.live = arm, live
+    def __init__(
+        self,
+        arm: Arm,
+        live: SessionModelProvider | None,
+        scenario: ReadScenario | None,
+        *,
+        free_opening: bool,
+    ):
+        self.free_opening = free_opening
+        self.arm, self.live, self.scenario = arm, live, scenario
         self.requests: list[SessionRequest] = []
 
     async def generate_session(self, request: SessionRequest) -> ModelTurn:
         self.requests.append(request)
-        if len(self.requests) == 1 and (self.arm == "fixed" or self.live is None):
-            view = request.current.task_model_view
-            hint = view.progress.get("suggested_opening_reads") if view else None
-            names = [n for n in hint if isinstance(n, str)] if isinstance(hint, list) else FIXED
+        view = request.current.task_model_view
+        progress = view.progress if view else {}
+        names: tuple[str, ...] = ()
+        if self.scenario and len(self.requests) == 1 and not self.free_opening:
+            # 真实模型各组共享同一次首读,隔离回执以后的决策。离线规划组则实际消费首轮建议。
+            hint = progress.get("suggested_opening_reads")
+            names = (
+                tuple(n for n in hint if isinstance(n, str))
+                if self.live is None and isinstance(hint, list)
+                else ("read_project",)
+            )
+        elif (
+            self.scenario
+            and len(self.requests) == 2
+            and view is not None
+            and view.phase == "decision"
+            and (self.arm == "fixed" or self.live is None)
+        ):
+            last = progress.get("suggested_last_read")
+            candidate = last.get("tool") if isinstance(last, dict) else None
+            names = (candidate if isinstance(candidate, str) else "read_lock",)
+        elif len(self.requests) == 1 and (self.arm == "fixed" or self.live is None):
+            hint = progress.get("suggested_opening_reads")
+            names = (
+                tuple(n for n in hint if isinstance(n, str)) if isinstance(hint, list) else FIXED
+            )
+        if names:
             return ModelTurn(
                 decision=ToolBatch(
                     calls=tuple(
-                        ToolCallAction(call_id=f"read-{i}", tool_name=n, arguments={})
+                        ToolCallAction(
+                            call_id=f"read-{len(self.requests)}-{i}"
+                            if self.scenario
+                            else f"read-{i}",
+                            tool_name=n,
+                            arguments={},
+                        )
                         for i, n in enumerate(names)
                     )
                 )
@@ -192,6 +260,8 @@ async def trial(
     live: SessionModelProvider | None,
     *,
     counter: OpenAICompatibleTokenCounter | None = None,
+    scenario: ReadScenario | None = None,
+    free_opening: bool = False,
 ) -> dict[str, object]:
     gold = CASES[case]
     fields = tuple(gold)
@@ -200,9 +270,14 @@ async def trial(
         + ", ".join(fields)
         + ". Use not_checked when the corresponding source was not checked."
     )
-    tools = registry()
+    if scenario:
+        goal += (
+            " If some fields are unreachable, maximize the number of requested fields "
+            "backed by successful reads."
+        )
+    tools = registry(scenario)
     names = tuple(d.name for d in tools.descriptors)
-    # 两组共享同一份声明,仅指定用户要的字段。每个需求都允许三个来源,
+    # 两组共享同一份声明,仅指定用户要的字段。每个需求允许全部可见来源,
     # 声明不提供逐题的读取组合。独立金标只用于最终评分。
     spec = TaskSpecification(
         route="execute",
@@ -238,7 +313,7 @@ async def trial(
     )
     config = replace(load_dataset().model.provider_config(), max_output_tokens=1024)
     counter = counter or OpenAICompatibleTokenCounter(config, encoding="cl100k_base")
-    driver = Driver(arm, live)
+    driver = Driver(arm, live, scenario, free_opening=free_opening)
     async with AgentHarness.from_config(
         path,
         tools=tools,
@@ -256,6 +331,7 @@ async def trial(
             context_recovery=False,
             adaptive_capabilities=False,
             plan_opening_reads=arm == "planned",
+            contingent_opening_reads=bool(scenario) and arm == "planned",
         ),
         reasoning_model=FakeModelProvider(
             (
@@ -301,6 +377,22 @@ async def trial(
         arm=arm,
         status=report.status.value,
         reads=[r.exchange.action.tool_name for r in records],
+        **(
+            dict(
+                scenario=scenario,
+                last_read_hints=[
+                    v.progress.get("suggested_last_read") if v else None for v in views
+                ],
+                errors=[
+                    r.exchange.observation.error.category.value
+                    if isinstance(r.exchange.observation, ToolFailedObservation)
+                    else None
+                    for r in records
+                ],
+            )
+            if scenario
+            else {}
+        ),
         hints=[v.progress.get("suggested_opening_reads") if v else None for v in views],
         visible_fields=sum(evidence.get(k) == v for k, v in gold.items()),
         delivered_fields=sum(answer.get(k) == v and evidence.get(k) == v for k, v in gold.items()),
@@ -311,9 +403,23 @@ async def trial(
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--after-first-read",
+        nargs="?",
+        const="all",
+        choices=("all", "healthy", "reader_fault", "source_outage"),
+        help="Compare follow-up reads after the same first receipt",
+    )
+    parser.add_argument(
+        "--free-opening",
+        action="store_true",
+        help="Let the model choose the initial batch in both live arms",
+    )
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--env-file", type=Path)
     args = parser.parse_args()
+    if args.free_opening and not (args.live and args.after_first_read):
+        parser.error("--free-opening requires --live and --after-first-read")
     transport = None
     model = None
     if args.live:
@@ -325,12 +431,29 @@ async def main() -> None:
         transport = Transport(base, os.environ["WEAVRIA_MODEL_API_KEY"], 30)
         model = OpenAICompatibleSessionProvider(config, transport=transport)
     arms: tuple[Arm, ...] = ("fixed", "unaided", "planned") if args.live else ("fixed", "planned")
+    if args.free_opening:
+        arms = ("unaided", "planned")
     try:
-        for case in CASES:
+        scenarios: tuple[ReadScenario, ...] = ("healthy", "reader_fault", "source_outage")
+        tasks: list[tuple[str, ReadScenario | None]] = (
+            [("release", s) for s in scenarios if args.after_first_read in ("all", s)]
+            if args.after_first_read
+            else [(c, None) for c in CASES]
+        )
+        for case, scenario in tasks:
             for arm in arms:
                 with tempfile.TemporaryDirectory() as d:
                     start = transport.calls if transport else 0
-                    result = await trial(Path(d) / "session.sqlite", case, arm, model)
+                    result = await trial(
+                        Path(d) / "session.sqlite",
+                        case,
+                        arm,
+                        model,
+                        scenario=scenario,
+                        free_opening=args.free_opening,
+                    )
+                    if args.free_opening:
+                        result["free_opening"] = True
                     result["provider"] = transport.observations[start:] if transport else []
                     print(json.dumps(result), flush=True)
     finally:

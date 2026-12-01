@@ -289,7 +289,9 @@ class AgentHarness:
             evidence is not None or preparation_context is not None
         ):
             raise ValueError("evidence and preparation context require task understanding")
-        if task_model_projector is not None and config.plan_opening_reads:
+        if task_model_projector is not None and (
+            config.plan_opening_reads or config.contingent_opening_reads
+        ):
             raise ValueError("custom task projectors must configure their own opening reads")
         if task_model_projector is not None and not (
             config.task_understanding and config.project_task_view
@@ -368,6 +370,18 @@ class AgentHarness:
                 include_unknown_time=memory.include_unknown_time,
                 retrieval=memory.retrieval,
             )
+        opening_reads = None
+        if config.plan_opening_reads or config.contingent_opening_reads:
+            # 分两轮读至少占用两次探索决策。必须保留合成机会,否则仍推荐整批。
+            limits = config.limits
+            exploration_calls = limits.max_model_calls - max(1, limits.finalization_model_calls)
+            opening_reads = OpeningReadPlanner(
+                tools,
+                max_reads=min(2, limits.max_tool_calls),
+                contingent=config.contingent_opening_reads
+                and limits.max_tool_calls == 2
+                and exploration_calls >= 2,
+            )
         return cls(
             path,
             model=model,
@@ -406,11 +420,7 @@ class AgentHarness:
                     compact_work_summary=config.context.work_summary_compaction,
                     material_handoff=config.work_material_handoff,
                     source_read_handoff=config.source_read_handoff,
-                    opening_reads=OpeningReadPlanner(
-                        tools, max_reads=min(2, config.limits.max_tool_calls)
-                    )
-                    if config.plan_opening_reads
-                    else None,
+                    opening_reads=opening_reads,
                 )
                 if config.task_understanding and config.project_task_view
                 else None

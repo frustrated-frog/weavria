@@ -13,6 +13,7 @@ from weavria.core import (
     TaskInput,
     TaskModelView,
     TaskModelViewSource,
+    ToolRecord,
     task_view_digest,
 )
 
@@ -310,6 +311,12 @@ class TaskModelViewProjector:
             )
         progress_payload: dict[str, JsonValue] = {"needs": progress}
         opening_active = bool(self._opening_reads and task.json_object_fields)
+        if opening_active and self._opening_reads and self._opening_reads.contingent:
+            definition["read_planning"] = (
+                "An opening suggestion may save a call until a read settles. "
+                "suggested_last_read estimates how many missing requested fields a visible source "
+                "could supply with the remaining call. Verify values from returned evidence."
+            )
         if (
             opening_active
             and self._opening_reads is not None
@@ -439,4 +446,55 @@ class TaskModelViewProjector:
             + (300 if opening_active else 0)
             + (SOURCE_READ_HINT_BYTES if source_handoff else 0),
             max_instruction_bytes=max_instruction_bytes,
+        )
+
+    def after_settled_read(
+        self,
+        view: TaskModelView,
+        task: TaskInput,
+        snapshot: SemanticSnapshot,
+        record: ToolRecord,
+    ) -> TaskModelView:
+        """依据第一份回执规划最后一次取证。建议只进入有界的模型进度投影。"""
+        if (
+            self._opening_reads is None
+            or not self._opening_reads.contingent
+            or view.phase != "decision"
+            or task.revision != 1
+            or not task.json_object_fields
+            or snapshot.work_status != "active"
+            or view.definition.get("route") != "execute"
+            or snapshot.version.semantic_sequence != 2
+            or view.projector_version != self.version
+            or view.source.task_sha256
+            != hashlib.sha256(task.model_dump_json().encode()).hexdigest()
+            or view.source.ledger_sha256 != task_view_digest(snapshot.need_ledger)
+            or view.source.visible_tools_sha256 != task_view_digest(snapshot.visible_tool_names)
+            or view.source.observation_sha256
+            != hashlib.sha256(snapshot.observation.model_dump_json().encode()).hexdigest()
+            or view.source.version != snapshot.version
+            or view.source.work_id != snapshot.work_id
+        ):
+            return view
+        frame = load_task_frame(snapshot.observation.payload)
+        ledger = load_need_ledger(snapshot.need_ledger)
+        suggestion = self._opening_reads.after_read(
+            task.json_object_fields, frame.requirements, snapshot.visible_tool_names, ledger, record
+        )
+        if suggestion is None:
+            return view
+        name, count = suggestion
+        # 复用首轮预留的 300 字节。新建议只有一个名称,合成与后续轮次从头投影。
+        return TaskModelView.model_validate(
+            {
+                **view.model_dump(),
+                "progress": {
+                    **view.progress,
+                    "suggested_last_read": {
+                        "tool": name,
+                        "potential_field_count": count,
+                        "remaining_tool_calls": 1,
+                    },
+                },
+            }
         )

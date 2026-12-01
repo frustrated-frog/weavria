@@ -1,8 +1,8 @@
 """Host projection port; Runtime does not interpret Harness task schemas."""
 
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
-from weavria.core import SemanticSnapshot, TaskInput, TaskModelView
+from weavria.core import SemanticSnapshot, TaskInput, TaskModelView, ToolRecord
 
 
 class TaskModelProjector(Protocol):
@@ -25,4 +25,17 @@ class TaskModelProjector(Protocol):
         *,
         phase: Literal["decision", "synthesis"],
         max_instruction_bytes: int,
+    ) -> TaskModelView: ...
+
+
+@runtime_checkable
+class SettledReadProjector(Protocol):
+    """可选的决策视图扩展。在一个已结算的单读之后、仅余一次工具额度时调用。"""
+
+    def after_settled_read(
+        self,
+        view: TaskModelView,
+        task: TaskInput,
+        snapshot: SemanticSnapshot,
+        record: ToolRecord,
     ) -> TaskModelView: ...

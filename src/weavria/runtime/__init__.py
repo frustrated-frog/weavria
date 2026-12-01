@@ -61,7 +61,7 @@ from .read_retry_review import (
 )
 from .scheduling import ToolScheduling
 from .state import EventAcceptanceError, Phase, RunState, reduce_event
-from .task_view import TaskModelProjector
+from .task_view import SettledReadProjector, TaskModelProjector
 
 __all__ = [
     "ACTION_VALUE_LEDGER_VERSION",
@@ -109,6 +109,7 @@ __all__ = [
     "SemanticProgressPolicy",
     "SemanticProgressPolicyFactory",
     "SemanticReadRetry",
+    "SettledReadProjector",
     "SystemClock",
     "TaskModelProjector",
     "ToolScheduling",

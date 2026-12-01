@@ -46,6 +46,8 @@ class HarnessConfig:
 
     # 按声明字段规划首批独立读取,由 Runtime 的实际调用额度限制宽度。
     plan_opening_reads: bool = False
+    # 总额度恰为两读且有两次探索决策时,比较分批取证的故障收益。
+    contingent_opening_reads: bool = False
 
     def __post_init__(self) -> None:
         if not self.configuration_id.strip() or len(self.configuration_id) > 128:
@@ -61,6 +63,7 @@ class HarnessConfig:
             self.work_material_handoff,
             self.source_read_handoff,
             self.plan_opening_reads,
+            self.contingent_opening_reads,
             self.read_retry_experience,
             self.read_retry_feedback,
         ):
@@ -68,7 +71,9 @@ class HarnessConfig:
                 raise ValueError("Harness feature switches must be booleans")
         if self.task_understanding and self.adaptive_capabilities and not self.project_task_view:
             raise ValueError("adaptive capabilities require task model projection")
-        if self.plan_opening_reads and not (self.task_understanding and self.project_task_view):
+        if (self.plan_opening_reads or self.contingent_opening_reads) and not (
+            self.task_understanding and self.project_task_view
+        ):
             raise ValueError("opening reads require task understanding and projection")
         if self.source_read_handoff and not (self.task_understanding and self.project_task_view):
             raise ValueError("source read handoff requires task understanding and projection")

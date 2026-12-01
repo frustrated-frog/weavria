@@ -86,6 +86,9 @@ def test_two_complementary_sources_beat_largest_single_source() -> None:
         assert plan.select(fields, (contract,), names) == ("left", "right")
         assert plan.select(("a", "b"), (contract,), names) == ("left",)
         assert plan.select(fields, (contract,), ("wide",)) == ("wide",)
+    # 仅有这两个互补来源时,等待首读无法改善故障后的选源,仍推荐同批。
+    adaptive = OpeningReadPlanner(ToolRegistry(tools), max_reads=2, contingent=True)
+    assert adaptive.select(fields, (contract,), ("left", "right")) == ("left", "right")
     single = OpeningReadPlanner(ToolRegistry(tools), max_reads=1)
     assert single.select(fields, (contract,), names) == ("wide",)
 
