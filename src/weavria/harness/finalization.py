@@ -20,13 +20,14 @@ from .requirements import (
     EvidenceResolver,
     NeedStatus,
     load_need_ledger,
+    required_read_observed,
 )
 from .understanding import load_task_frame
 from .work import load_work
 
 
 class NeedFinalizationPolicy:
-    version = "need-finalization/7"
+    version = "need-finalization/8"
 
     def __init__(self, evidence: EvidenceResolver | None = None) -> None:
         self._evidence = evidence or EvidenceResolver()
@@ -106,7 +107,14 @@ class NeedFinalizationPolicy:
         # acquisition_status 描述已观察的尝试,不是整个 Need 的可达性证明。
         # 同一个工具换参数、换来源仍可能补齐证据;只有必需证据全部满足,才允许
         # 主动提前收尾。资源预留、工具预算和停滞后的有限收尾由 Runtime 单独决定。
-        eligible = ledger.mandatory_satisfied(required)
+        # 其他来源可能已填齐所有字段。还缺必查回执时保持探索机会,额度耗尽时
+        # 只进入有限收尾,最终候选仍要经过同一条来源验收。
+        named_reads_ready = all(
+            required_read_observed(o, ledger, context.records)
+            for o in frame.obligations
+            if o.required_read
+        )
+        eligible = named_reads_ready and ledger.mandatory_satisfied(required)
         bindings = tuple(
             item
             for item in ledger.bindings
@@ -270,7 +278,13 @@ class NeedFinalizationPolicy:
             if item.need_id not in covered
             or not ledger.state_for(item.need_id).acquisition_complete
         )
-        mode = "complete" if not missing else "limited" if usable else "unavailable"
+        mode = (
+            "complete"
+            if not missing and named_reads_ready
+            else "limited"
+            if usable
+            else "unavailable"
+        )
         return FinalizationAssessment(
             eligible,
             mode,

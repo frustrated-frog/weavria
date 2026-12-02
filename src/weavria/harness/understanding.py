@@ -89,6 +89,7 @@ from .requirements import (
 from .targets import (
     LiteralTargetResolver,
     MaterialContract,
+    TargetedContract,
     TargetResolver,
     TargetSelection,
     bind_targets,
@@ -210,17 +211,19 @@ class CapabilityNeed(_Contract):
     necessity: Literal["required", "optional"]
 
 
-class CompletionCriterion(_Contract):
+class CompletionCriterion(TargetedContract):
     """A declared success obligation; semantic truth still needs an evaluator."""
 
-    kind: Literal["response", "clarification", "capability_result"]
+    kind: Literal["response", "clarification", "capability_result", "required_read"]
     description: _Text
     capability: _CapabilityName | None = None
 
     @model_validator(mode="after")
     def validate_capability_reference(self) -> Self:
-        if (self.kind == "capability_result") != (self.capability is not None):
-            raise ValueError("only capability_result criteria name a capability")
+        if (self.kind == "required_read") != (self.schema_version == 2):
+            raise ValueError("required_read is a v2 criterion")
+        if (self.kind in ("capability_result", "required_read")) != (self.capability is not None):
+            raise ValueError("capability result and required read criteria must name a capability")
         return self
 
 
@@ -281,6 +284,15 @@ class TaskSpecification(_Contract):
     resolved_outcome_key: _SemanticKey | None = None
     # 声明判断任务完成所需的条件,至少一项且最多八项,避免没有验收定义的任务规格。
     completion_criteria: tuple[CompletionCriterion, ...] = Field(min_length=1, max_length=8)
+
+    @property
+    def required_read_sources(self) -> frozenset[str]:
+        """部分交付也须有回执的来源。普通能力声明继续使用原有验收规则。"""
+        return frozenset(
+            item.capability
+            for item in self.completion_criteria
+            if item.kind == "required_read" and item.capability is not None
+        )
 
     # 在所有字段完成类型校验后执行跨字段校验,因为这些规则依赖完整对象。
     @model_validator(mode="after")
@@ -984,7 +996,7 @@ class TaskUnderstandingInputAdmission(Protocol):
 class ModelTaskInterpreter:
     """Compile validated declarations with one shared, deadline-bound correction path."""
 
-    version = "model-task-understanding/16+need-view/1"
+    version = "model-task-understanding/16+need-view/1+required-read/1"
 
     def __init__(
         self,
@@ -1506,6 +1518,10 @@ def _task_specification_request(
         "resolve references or continuations expressed by the current user, including a bound "
         "clarification. Do not carry over a previous deliverable, entity filter, or requested "
         "count merely because it is recent. Assistant answers cannot create user requirements. "
+        "If the user requires checking a particular source even for partial delivery, encode "
+        "that check as kind=required_read, schema_version=2, capability=the named reader, "
+        "description=the exact user instruction. If sources are interchangeable or field "
+        "coverage takes precedence, use ordinary v1 criteria. "
         "Use direct when no external capability is needed, clarify when "
         "missing user intent blocks safe progress, and execute only when at least one "
         "listed capability is useful. Cross-field invariants not fully expressed by the "
@@ -1759,7 +1775,9 @@ def _validate_model_specification(
             None,
             "Task interpreter selected fields outside capability output contracts",
         )
-    target_feedback = _target_selection_feedback(specification, request)
+    target_feedback = _required_read_feedback(specification, request) or _target_selection_feedback(
+        specification, request
+    )
     if target_feedback is not None:
         return (
             None,
@@ -1768,6 +1786,39 @@ def _validate_model_specification(
             "Task interpreter selected targets outside capability or task contracts",
         )
     return specification, "", None, ""
+
+
+def _required_read_feedback(
+    specification: TaskSpecification, request: TaskUnderstandingInput
+) -> str | None:
+    # 引用必须出自本版任务原文。来源只能是已选择、可独立执行且关联到必需字段的低风险读。
+    catalogue = {c.name: c for c in request.capabilities}
+    for criterion in specification.completion_criteria:
+        if criterion.kind != "required_read":
+            continue
+        if not any(
+            criterion.description in text for text in (request.task.goal, *request.task.constraints)
+        ):
+            return "required_read.description must quote a source requirement from the current task"
+        source = catalogue.get(criterion.capability or "")
+        if (
+            source is None
+            or source.behavior != "read_only"
+            or source.risk != "low"
+            or source.approval_required
+            or source.input_schema.get("type") != "object"
+            or source.input_schema.get("properties") != {}
+            or source.input_schema.get("required")
+            or not any(
+                n.required
+                and n.source == "external"
+                and n.required_fields
+                and source.name in n.capability_names
+                for n in specification.information_needs
+            )
+        ):
+            return "required_read requires a low-risk no-argument reader linked to a required field"
+    return None
 
 
 def _target_selection_feedback(
@@ -1950,7 +2001,7 @@ def _normalize_action_completion_criteria(
         capability
         for item in raw_criteria
         if isinstance(item, dict)
-        and item.get("kind") == "capability_result"
+        and item.get("kind") in ("capability_result", "required_read")
         and isinstance((capability := item.get("capability")), str)
     }
     missing = tuple(dict.fromkeys(name for name in required_names if name not in referenced))
@@ -2790,6 +2841,12 @@ class TaskUnderstandingEngine:
                         )
                     }
                 )
+        # 最终声明也可能来自第三方解释器、澄清决策或语义修复,提交前统一校验。
+        priority_error = _required_read_feedback(specification, snapshot)
+        if priority_error:
+            raise TaskUnderstandingError(
+                RunError(category=ErrorCategory.INVALID_MODEL_RESPONSE, message=priority_error)
+            )
         selected = tuple(need.name for need in specification.capability_needs)
         request_json = snapshot.model_dump_json()
         request_sha256 = hashlib.sha256(request_json.encode()).hexdigest()
@@ -3511,6 +3568,14 @@ def _compile_obligations(
             requirement.need_id
             for requirement in requirements
             if criterion.capability in requirement.capability_names
+            and (
+                criterion.kind != "required_read"
+                or (
+                    requirement.required
+                    and requirement.source == "external"
+                    and requirement.required_fields
+                )
+            )
         )
         obligations.append(
             CompletionObligation(
@@ -3521,8 +3586,15 @@ def _compile_obligations(
                         "ordinal": ordinal,
                         "kind": kind,
                         "description": criterion.description,
+                        **(
+                            {"required_read": criterion.capability}
+                            if criterion.kind == "required_read"
+                            else {}
+                        ),
                     },
                 ),
+                schema_version=2 if criterion.kind == "required_read" else 1,
+                required_read=criterion.kind == "required_read",
                 kind=kind,
                 need_ids=related,
                 capability_name=criterion.capability,

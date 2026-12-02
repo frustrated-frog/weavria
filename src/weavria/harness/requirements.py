@@ -35,7 +35,7 @@ from .located_read import (
     repair_choices,
 )
 from .outcome_contracts import CapabilityOutcome
-from .targets import EvidenceTargetBinding, MaterialContract, same_target_value
+from .targets import EvidenceTargetBinding, MaterialContract, TargetedContract, same_target_value
 
 _Identifier = Annotated[
     str,
@@ -218,9 +218,10 @@ class InformationRequirement(MaterialContract):
         return self
 
 
-class CompletionObligation(_SemanticContract):
+class CompletionObligation(TargetedContract):
     """Trusted compilation target for a low-trust completion criterion."""
 
+    required_read: bool = Field(default=False, exclude_if=lambda value: not value)
     obligation_id: _Identifier
     kind: Literal["answer", "need_satisfied", "clarification", "capability_result"]
     need_ids: tuple[_Identifier, ...] = ()
@@ -230,6 +231,11 @@ class CompletionObligation(_SemanticContract):
 
     @model_validator(mode="after")
     def validate_obligation(self) -> Self:
+        if self.required_read != (self.schema_version == 2) or (
+            self.required_read
+            and (self.kind != "capability_result" or not self.required or not self.need_ids)
+        ):
+            raise ValueError("v2 named reads require a capability and linked evidence needs")
         if self.kind == "need_satisfied" and not self.need_ids:
             raise ValueError("need satisfaction obligation requires at least one need")
         if (self.kind == "capability_result") != (self.capability_name is not None):
@@ -547,6 +553,44 @@ class EvidenceProbe(_SemanticContract):
         if self.status == "matched" and self.missing_fields:
             raise ValueError("matched probe cannot retain missing fields")
         return self
+
+
+def read_contributed_fields(
+    record: ToolRecord, ledger: NeedLedger, need_ids: frozenset[str]
+) -> bool:
+    """核对已授权的读取和当前需求探测是否指向同一份有字段贡献的原件。"""
+    artifact = record.artifact
+    authorization = record.authorization
+    if (
+        artifact is None
+        or authorization is None
+        or not authorization.allowed
+        or authorization.normalized_arguments
+        or record.poll_after_seconds is not None
+    ):
+        return False
+    return any(
+        p.need_id in need_ids
+        and p.producer_call_id == artifact.call_id
+        and p.tool_name == record.exchange.action.tool_name
+        and p.artifact_id == artifact.artifact_id
+        and p.artifact_sha256 == artifact.sha256
+        and p.status in ("partial", "matched")
+        and p.matched_fields
+        for p in ledger.probes
+    )
+
+
+def required_read_observed(
+    obligation: CompletionObligation, ledger: NeedLedger, records: tuple[ToolRecord, ...]
+) -> bool:
+    """以同一判据限制提前收尾和最终发布。"""
+    needs = frozenset(obligation.need_ids)
+    return any(
+        r.exchange.action.tool_name == obligation.capability_name
+        and read_contributed_fields(r, ledger, needs)
+        for r in records
+    )
 
 
 def load_need_ledger(value: str | Mapping[str, object]) -> NeedLedger:

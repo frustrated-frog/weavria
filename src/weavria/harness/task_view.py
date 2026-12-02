@@ -302,6 +302,11 @@ class TaskModelViewProjector:
                 "not archive wrappers. Follow the original user request."
             ),
         }
+        if frame.specification.required_read_sources:
+            definition["required_read"] = (
+                "Every required_read must contribute evidence from the named source even for "
+                "partial delivery. Prioritize these reads, then maximize remaining field coverage."
+            )
         if any(choices.values()):
             definition["lookup_repair_contract"] = (
                 "When lookup_repair is null, the original lookup returned no candidates. "
@@ -327,7 +332,10 @@ class TaskModelViewProjector:
             and snapshot.work_status == "active"
         ):
             names = self._opening_reads.select(
-                task.json_object_fields, frame.requirements, snapshot.visible_tool_names
+                task.json_object_fields,
+                frame.requirements,
+                snapshot.visible_tool_names,
+                required_sources=frame.specification.required_read_sources,
             )
             if names:
                 progress_payload["suggested_opening_reads"] = list(names)
@@ -479,7 +487,12 @@ class TaskModelViewProjector:
         frame = load_task_frame(snapshot.observation.payload)
         ledger = load_need_ledger(snapshot.need_ledger)
         suggestion = self._opening_reads.after_read(
-            task.json_object_fields, frame.requirements, snapshot.visible_tool_names, ledger, record
+            task.json_object_fields,
+            frame.requirements,
+            snapshot.visible_tool_names,
+            ledger,
+            record,
+            required_sources=frame.specification.required_read_sources,
         )
         if suggestion is None:
             return view

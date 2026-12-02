@@ -6,7 +6,7 @@ from itertools import combinations
 from weavria.core import ErrorCategory, ToolFailedObservation, ToolRecord, task_view_digest
 from weavria.tools import ToolRegistry
 
-from .requirements import InformationRequirement, NeedLedger
+from .requirements import InformationRequirement, NeedLedger, read_contributed_fields
 
 
 class OpeningReadPlanner:
@@ -72,27 +72,34 @@ class OpeningReadPlanner:
         fields: tuple[str, ...],
         requirements: tuple[InformationRequirement, ...],
         visible: tuple[str, ...],
+        *,
+        required_sources: frozenset[str] = frozenset(),
     ) -> tuple[str, ...]:
         """在可见工具中最大化字段并集。同分先省调用,再按稳定名称排序。"""
         coverage = self._coverage(fields, requirements, visible)
         # 等覆盖来源在正常批次内只占一个候选。保留原表供失败分支寻找替代项。
-        masks: dict[int, str] = {}
+        # 有来源义务时,相同覆盖的必查与替代来源不能合并。无法覆盖全部
+        # 必查来源时不发布暗示可满足该义务的首批建议。
+        if not required_sources.issubset(coverage) or len(required_sources) > self._max_reads:
+            return ()
+        masks: dict[tuple[int, str | None], str] = {}
         for name, mask in coverage.items():
-            masks.setdefault(mask, name)
+            masks.setdefault((mask, name if name in required_sources else None), name)
         best: tuple[str, ...] = ()
         covered = 0
         for width in range(1, self._max_reads + 1):
-            for group in combinations(masks.items(), width):
+            for names in combinations(masks.values(), width):
+                if not required_sources.issubset(names):
+                    continue
                 combined = 0
-                for mask, _ in group:
-                    combined |= mask
+                for name in names:
+                    combined |= coverage[name]
                 count = combined.bit_count()
-                names = tuple(sorted(name for _, name in group))
                 if count > covered or (
                     count == covered and (len(names), names) < (len(best), best)
                 ):
                     best, covered = names, count
-        if self._contingent and len(best) == 2:
+        if self._contingent and len(best) == 2 and not required_sources:
             # 保持原计划在两次成功时的最大覆盖。只比较该对的两个执行顺序:
             # 若首读失败,换源比继续固定第二项至少多覆盖一项,才值得等一轮回执。
             gain, first = min(
@@ -123,6 +130,8 @@ class OpeningReadPlanner:
         visible: tuple[str, ...],
         ledger: NeedLedger,
         record: ToolRecord,
+        *,
+        required_sources: frozenset[str] = frozenset(),
     ) -> tuple[str, int] | None:
         """仅对已获准的首次独立读取计算替代或互补来源。调用方核对剩余额度。"""
         name = record.exchange.action.tool_name
@@ -171,6 +180,26 @@ class OpeningReadPlanner:
             n for n in visible if n != name and (group is None or self._groups.get(n) != group)
         )
         masks = self._coverage(fields, requirements, eligible, ledger)
+        if required_sources:
+            # 已由其他来源取得同名字段,不能解除指定来源义务。即便增量字段数
+            # 为零,只要它仍能核对一个任务字段,最后一次读取也应留给它。
+            need_ids = frozenset(
+                n.need_id
+                for n in requirements
+                if n.required
+                and n.source == "external"
+                and n.required_fields
+                and name in n.capability_names
+            )
+            pending = required_sources - (
+                {name} if read_contributed_fields(record, ledger, need_ids) else set()
+            )
+            if pending:
+                if len(pending) != 1:
+                    return None
+                target = next(iter(pending))
+                possible = self._coverage(fields, requirements, eligible)
+                return (target, masks.get(target, 0).bit_count()) if target in possible else None
         if not masks:
             return None
         best = min(masks, key=lambda n: (-masks[n].bit_count(), n))

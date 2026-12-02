@@ -18,6 +18,7 @@ from examples.live_memory_formation import Transport
 from examples.m1_harness import load_dataset, load_environment
 from weavria.context import ContextCompilerConfig
 from weavria.core import (
+    CompletionChecked,
     ContextSelected,
     ErrorCategory,
     FinishAction,
@@ -41,10 +42,13 @@ from weavria.harness import (
     HarnessConfig,
     InformationNeed,
     TaskSpecification,
+    TaskUnderstandingError,
 )
 from weavria.models import (
     FakeModelProvider,
     ModelCapabilities,
+    ModelProvider,
+    OpenAICompatibleProvider,
     OpenAICompatibleSessionProvider,
     OpenAICompatibleTokenCounter,
     SessionModelProvider,
@@ -53,6 +57,7 @@ from weavria.runtime import RunLimits
 from weavria.tools import ToolContext, ToolFault, ToolRegistry, TypedTool
 
 type ReadScenario = Literal["healthy", "reader_fault", "source_outage"]
+type SourcePriority = Literal["coverage", "legacy", "required"]
 type Arm = Literal["fixed", "unaided", "planned"]
 COMMIT = "7fca479"
 FIXED = ("read_project", "read_lock")
@@ -262,6 +267,8 @@ async def trial(
     counter: OpenAICompatibleTokenCounter | None = None,
     scenario: ReadScenario | None = None,
     free_opening: bool = False,
+    source_priority: SourcePriority | None = None,
+    interpreter: ModelProvider | None = None,
 ) -> dict[str, object]:
     gold = CASES[case]
     fields = tuple(gold)
@@ -274,6 +281,16 @@ async def trial(
         goal += (
             " If some fields are unreachable, maximize the number of requested fields "
             "backed by successful reads."
+        )
+    source_instruction = "Even for a partial answer, you must check the lock file for its revision."
+    if source_priority:
+        goal += " " + (
+            source_instruction
+            if source_priority != "coverage"
+            else (
+                "When choices conflict, prefer more evidence-backed fields "
+                "over checking the lock file."
+            )
         )
     tools = registry(scenario)
     names = tuple(d.name for d in tools.descriptors)
@@ -302,9 +319,12 @@ async def trial(
         ),
         completion_criteria=(
             CompletionCriterion(
-                kind="capability_result",
+                kind="required_read" if source_priority == "required" else "capability_result",
+                schema_version=2 if source_priority == "required" else 1,
                 capability="read_lock",
-                description="Check the lock revision",
+                description=source_instruction
+                if source_priority == "required"
+                else "Check the lock revision",
             ),
             CompletionCriterion(
                 kind="response", description="Report source-backed values and gaps"
@@ -333,7 +353,8 @@ async def trial(
             plan_opening_reads=arm == "planned",
             contingent_opening_reads=bool(scenario) and arm == "planned",
         ),
-        reasoning_model=FakeModelProvider(
+        reasoning_model=interpreter
+        or FakeModelProvider(
             (
                 ModelResponse(
                     action=ToolCallAction(
@@ -393,6 +414,21 @@ async def trial(
             if scenario
             else {}
         ),
+        **(
+            dict(
+                source_priority=source_priority,
+                criteria=views[0].definition.get("delivery_requirements")
+                if views and views[0]
+                else None,
+                checks=[
+                    f.assessment.decision.model_dump(mode="json")
+                    for f in facts
+                    if isinstance(f, CompletionChecked)
+                ],
+            )
+            if source_priority
+            else {}
+        ),
         hints=[v.progress.get("suggested_opening_reads") if v else None for v in views],
         visible_fields=sum(evidence.get(k) == v for k, v in gold.items()),
         delivered_fields=sum(answer.get(k) == v and evidence.get(k) == v for k, v in gold.items()),
@@ -415,12 +451,29 @@ async def main() -> None:
         action="store_true",
         help="Let the model choose the initial batch in both live arms",
     )
+    parser.add_argument("--source-priority", choices=("coverage", "legacy", "required"))
+    parser.add_argument(
+        "--interpret", action="store_true", help="Use the live task interpreter for source priority"
+    )
+    parser.add_argument(
+        "--interpret-output-tokens",
+        type=int,
+        default=2048,
+        help="Output budget for the live task declaration",
+    )
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--env-file", type=Path)
     args = parser.parse_args()
     if args.free_opening and not (args.live and args.after_first_read):
         parser.error("--free-opening requires --live and --after-first-read")
+    if args.source_priority and not args.after_first_read:
+        parser.error("--source-priority requires --after-first-read")
+    if args.interpret and not (args.live and args.source_priority in ("coverage", "required")):
+        parser.error(
+            "--interpret requires --live and an explicit coverage or required source priority"
+        )
     transport = None
+    interpreter = None
     model = None
     if args.live:
         load_environment(args.env_file)
@@ -429,6 +482,10 @@ async def main() -> None:
         if base != "https://api.openai.com/v1" or os.environ["WEAVRIA_MODEL_NAME"] != config.model:
             raise ValueError("expected frozen M1 provider")
         transport = Transport(base, os.environ["WEAVRIA_MODEL_API_KEY"], 30)
+        if args.interpret:
+            interpreter = OpenAICompatibleProvider(
+                replace(config, max_output_tokens=args.interpret_output_tokens), transport=transport
+            )
         model = OpenAICompatibleSessionProvider(config, transport=transport)
     arms: tuple[Arm, ...] = ("fixed", "unaided", "planned") if args.live else ("fixed", "planned")
     if args.free_opening:
@@ -444,14 +501,31 @@ async def main() -> None:
             for arm in arms:
                 with tempfile.TemporaryDirectory() as d:
                     start = transport.calls if transport else 0
-                    result = await trial(
-                        Path(d) / "session.sqlite",
-                        case,
-                        arm,
-                        model,
-                        scenario=scenario,
-                        free_opening=args.free_opening,
-                    )
+                    try:
+                        result = await trial(
+                            Path(d) / "session.sqlite",
+                            case,
+                            arm,
+                            model,
+                            scenario=scenario,
+                            free_opening=args.free_opening,
+                            source_priority=args.source_priority,
+                            interpreter=interpreter,
+                        )
+                    except TaskUnderstandingError as exc:
+                        if not args.interpret:
+                            raise
+                        # 真实解释因声明或额度失败也计入实验,继续另一组并保留调用成本。
+                        result = dict[str, object](
+                            case=case,
+                            arm=arm,
+                            scenario=scenario,
+                            source_priority=args.source_priority,
+                            status="preparation_failed",
+                            error=exc.error.category.value,
+                            delivered_fields=0,
+                            required_fields=len(CASES[case]),
+                        )
                     if args.free_opening:
                         result["free_opening"] = True
                     result["provider"] = transport.observations[start:] if transport else []

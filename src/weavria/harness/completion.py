@@ -17,7 +17,13 @@ from weavria.runtime import CompletionContext
 
 from .bounded_fact import BoundedFactContract
 from .outcomes import capability_outcome_scope, outcome_is_current
-from .requirements import EvidenceResolver, NeedLedger, NeedStatus, load_need_ledger
+from .requirements import (
+    EvidenceResolver,
+    NeedLedger,
+    NeedStatus,
+    load_need_ledger,
+    required_read_observed,
+)
 from .understanding import TaskFrame, load_task_frame
 from .work import load_work
 
@@ -68,7 +74,7 @@ class CandidateAnswerVerifier(Protocol):
 class TaskCompletionEvaluator:
     """Evaluate declared obligations without trusting model claims of completion."""
 
-    version = "task-obligations/14"
+    version = "task-obligations/15"
 
     def __init__(
         self,
@@ -221,6 +227,19 @@ class TaskCompletionEvaluator:
                 read_artifact=context.read_artifact,
             )
         verdicts = _verdicts(frame, ledger, context.records)
+        # 即使 Runtime 已进入有限收尾,用户明确指定的来源也必须拿到有效回执。
+        # 保留逐项 verdict,使失败能追溯到缺少的来源,并继续尊重成果验证器的裁决。
+        for obligation, verdict in zip(frame.obligations, verdicts, strict=True):
+            if obligation.required_read and verdict.result != "satisfied":
+                return CompletionEvaluation(
+                    disposition="repair",
+                    verdicts=verdicts,
+                    outcome="unverifiable",
+                    reason_code="required_read_unverified",
+                    next_required_actions=(
+                        f"Read {obligation.capability_name} and obtain evidence before delivery.",
+                    ),
+                )
         required_states = tuple(
             ledger.state_for(item.need_id)
             for item in frame.requirements
@@ -512,6 +531,16 @@ def _verdicts(
                 )
             )
             continue
+        priority_read = obligation.required_read
+        if priority_read and not required_read_observed(obligation, ledger, records):
+            verdicts.append(
+                ObligationVerdict(
+                    obligation_id=obligation.obligation_id,
+                    result="unsatisfied",
+                    reason_code="required_read_missing",
+                )
+            )
+            continue
         outcome = next(
             (
                 item
@@ -527,6 +556,12 @@ def _verdicts(
                 and outcome.status == "verified"
                 and outcome_is_current(outcome, frame, records)
             )
+            if (
+                priority_read
+                and obligation.verifier_key
+                and outcome.verifier_key != obligation.verifier_key
+            ):
+                verified = False
             repair = current and outcome.status == "repair"
             verdicts.append(
                 ObligationVerdict(
@@ -537,6 +572,17 @@ def _verdicts(
                     else "capability_outcome_repair"
                     if repair
                     else "capability_outcome_unverifiable",
+                )
+            )
+            continue
+        if priority_read:
+            verdicts.append(
+                ObligationVerdict(
+                    obligation_id=obligation.obligation_id,
+                    result="unknown" if obligation.verifier_key else "satisfied",
+                    reason_code="required_verifier_missing"
+                    if obligation.verifier_key
+                    else "required_read_observed",
                 )
             )
             continue
