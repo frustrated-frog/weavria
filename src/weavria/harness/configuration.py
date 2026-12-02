@@ -49,6 +49,9 @@ class HarnessConfig:
     # 总额度恰为两读且有两次探索决策时,比较分批取证的故障收益。
     contingent_opening_reads: bool = False
 
+    # 仅为首次直接字段读取提供紧凑声明,仍由通用解释器提交任务。
+    compact_field_declarations: bool = False
+
     def __post_init__(self) -> None:
         if not self.configuration_id.strip() or len(self.configuration_id) > 128:
             raise ValueError("configuration ID must be nonblank and at most 128 characters")
@@ -63,6 +66,7 @@ class HarnessConfig:
             self.work_material_handoff,
             self.source_read_handoff,
             self.plan_opening_reads,
+            self.compact_field_declarations,
             self.contingent_opening_reads,
             self.read_retry_experience,
             self.read_retry_feedback,
@@ -71,6 +75,8 @@ class HarnessConfig:
                 raise ValueError("Harness feature switches must be booleans")
         if self.task_understanding and self.adaptive_capabilities and not self.project_task_view:
             raise ValueError("adaptive capabilities require task model projection")
+        if self.compact_field_declarations and not self.task_understanding:
+            raise ValueError("compact field declarations require task understanding")
         if (self.plan_opening_reads or self.contingent_opening_reads) and not (
             self.task_understanding and self.project_task_view
         ):

@@ -1,13 +1,18 @@
 """对照独立标注,评价解释阶段最终编译的必查来源及未能进入执行的原因。"""
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from weavria.core import ErrorCategory, TaskInput
-from weavria.harness import CatalogSnapshot, TaskUnderstandingEngine, TaskUnderstandingError
+from weavria.harness import (
+    CatalogSnapshot,
+    TaskFrame,
+    TaskUnderstandingEngine,
+    TaskUnderstandingError,
+)
 from weavria.tools import ToolRegistry
 
 type Source = Annotated[str, Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_]{0,127}$")]
@@ -100,7 +105,11 @@ class RequiredReadScore(BaseModel):
 
 
 async def evaluate_required_reads(
-    case: RequiredReadCase, tools: ToolRegistry, engine: TaskUnderstandingEngine
+    case: RequiredReadCase,
+    tools: ToolRegistry,
+    engine: TaskUnderstandingEngine,
+    *,
+    observe_frame: Callable[[TaskFrame], None] | None = None,
 ) -> RequiredReadScore:
     """运行正常准备入口,只评分最终 Frame。保留取消与框架缺陷的原有传播语义。"""
     catalogue = CatalogSnapshot.from_registry(tools)
@@ -132,6 +141,8 @@ async def evaluate_required_reads(
             case=case, status=status, observed=None, reason=exc.error.category.value
         )
     frame = prepared.record.frame
+    if observe_frame is not None:
+        observe_frame(frame)
     if frame.specification.route != "execute":
         return RequiredReadScore(
             case=case, status="unexpected_route", observed=None, reason=frame.specification.route

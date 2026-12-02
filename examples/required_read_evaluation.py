@@ -24,6 +24,7 @@ from weavria.harness import (
     CompletionCriterion,
     InformationNeed,
     ModelTaskInterpreter,
+    TaskFrame,
     TaskSpecification,
     TaskUnderstandingEngine,
     TaskUnderstandingInput,
@@ -218,8 +219,34 @@ class OrdinarySources:
         )
 
 
+def execution_shape(frame: TaskFrame) -> dict[str, object]:
+    """只比较这套独立字段题的执行结构。去掉生成的标识与说明文字,保留需求分组和义务的连接关系。"""
+    needs: dict[str, dict[str, object]] = {}
+    for need in frame.requirements:
+        item = need.model_dump(mode="json", exclude={"need_id", "origin_ref", "description"})
+        item["required_fields"] = sorted(need.required_fields)
+        item["capability_names"] = sorted(need.capability_names)
+        needs[need.need_id] = item
+    obligations: list[dict[str, object]] = []
+    for obligation in frame.obligations:
+        item = obligation.model_dump(mode="json", exclude={"obligation_id", "need_ids"})
+        item["linked_needs"] = sorted(task_view_digest(needs[n]) for n in obligation.need_ids)
+        obligations.append(item)
+    return {
+        "route": frame.specification.route,
+        "capabilities": sorted((c.name, c.necessity) for c in frame.specification.capability_needs),
+        "requirements": sorted(needs.values(), key=task_view_digest),
+        "obligations": sorted(obligations, key=task_view_digest),
+    }
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--compact-fields",
+        action="store_true",
+        help="Offer the compact field declaration to the live interpreter",
+    )
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--budgets", type=int, nargs="+", default=[1024, 2048])
@@ -257,7 +284,9 @@ async def main() -> None:
             )
             transport = TrialTransport(base, os.environ["WEAVRIA_MODEL_API_KEY"], 30)
             interpreter = ModelTaskInterpreter(
-                OpenAICompatibleProvider(model, transport=transport), context_compiler=compiler
+                OpenAICompatibleProvider(model, transport=transport),
+                context_compiler=compiler,
+                compact_field_declarations=args.compact_fields,
             )
         else:
             interpreter = OrdinarySources()
@@ -266,15 +295,22 @@ async def main() -> None:
         try:
             for case, tools in matrix:
                 start = len(transport.samples) if transport else 0
-                trial = await evaluate_required_reads(case, tools, engine)
+                frames: list[TaskFrame] = []
+                trial = await evaluate_required_reads(
+                    case, tools, engine, observe_frame=frames.append
+                )
+                shape = execution_shape(frames[0]) if trial.status == "prepared" else None
                 scores.append(trial)
                 print(
                     json.dumps(
                         dict(
                             case=case.case_id,
                             budget=budget,
+                            compact_fields=args.compact_fields and budget is not None,
                             status=trial.status,
                             reason=trial.reason,
+                            execution_shape=shape,
+                            execution_sha256=task_view_digest(shape) if shape is not None else None,
                             expected=case.expected,
                             observed=trial.observed,
                             missed=trial.missed,

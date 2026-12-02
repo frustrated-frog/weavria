@@ -315,7 +315,11 @@ class AgentHarness:
                 counter=reasoning_counter,
                 config=preparation_context,
             )
-            interpreter = ModelTaskInterpreter(reasoning_model, context_compiler=compiler)
+            interpreter = ModelTaskInterpreter(
+                reasoning_model,
+                context_compiler=compiler,
+                compact_field_declarations=config.compact_field_declarations,
+            )
             if config.work_recheck:
                 work_rechecker = ModelWorkRechecker(
                     reasoning_model,

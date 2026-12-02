@@ -269,6 +269,7 @@ async def trial(
     free_opening: bool = False,
     source_priority: SourcePriority | None = None,
     interpreter: ModelProvider | None = None,
+    compact_field_declarations: bool = False,
 ) -> dict[str, object]:
     gold = CASES[case]
     fields = tuple(gold)
@@ -352,6 +353,7 @@ async def trial(
             adaptive_capabilities=False,
             plan_opening_reads=arm == "planned",
             contingent_opening_reads=bool(scenario) and arm == "planned",
+            compact_field_declarations=compact_field_declarations,
         ),
         reasoning_model=interpreter
         or FakeModelProvider(

@@ -43,6 +43,12 @@ from weavria.models import ModelCallError, ModelProvider, call_model
 from weavria.sessions import SessionTaskPreparationError
 from weavria.tools import ToolDescriptor, ToolRegistry
 
+from ._field_declaration import (
+    FieldDeclarationError,
+    expand_field_declaration,
+    field_declaration_request,
+    offer_field_declaration,
+)
 from .capabilities import CatalogSnapshot
 from .capability_discovery import CapabilityDiscoveryReport, ModelCapabilityDiscovery
 from .coverage import (
@@ -1003,15 +1009,27 @@ class ModelTaskInterpreter:
         provider: ModelProvider,
         *,
         context_compiler: ModelRequestContextCompiler | None = None,
+        compact_field_declarations: bool = False,
     ) -> None:
+        if type(compact_field_declarations) is not bool:
+            raise ValueError("compact_field_declarations must be boolean")
+        self._compact_fields = compact_field_declarations
+        if compact_field_declarations:
+            self.version += "+field-declaration/1"
         self._provider = provider
         self._context_compiler = context_compiler
+
+    def _initial_request(self, request: TaskUnderstandingInput) -> tuple[ModelRequest, bool]:
+        if self._compact_fields and offer_field_declaration(request):
+            return field_declaration_request(request, _SPECIFICATION_TOOL), True
+        model, _ = _task_specification_request(request)
+        return model, False
 
     def input_fits(self, request: TaskUnderstandingInput) -> bool:
         """Admit the initial request with the same compiler used for actual dispatch."""
         if self._context_compiler is None:
             return True
-        model_request, _ = _task_specification_request(request)
+        model_request, _ = self._initial_request(request)
         try:
             self._context_compiler.compile(model_request)
         except ModelRequestContextError:
@@ -1022,9 +1040,13 @@ class ModelTaskInterpreter:
         self, request: TaskUnderstandingInput, *, max_duration: float
     ) -> TaskSpecification:
         request = TaskUnderstandingInput.model_validate_json(request.model_dump_json())
-        model_request, _ = _task_specification_request(request)
+        model_request, compact = self._initial_request(request)
         return await self._generate(
-            request, model_request, stage="interpretation", max_duration=max_duration
+            request,
+            model_request,
+            stage="interpretation",
+            max_duration=max_duration,
+            compact=compact,
         )
 
     async def repair(
@@ -1105,6 +1127,7 @@ class ModelTaskInterpreter:
         stage: Literal["interpretation", "semantic_repair"],
         max_duration: float,
         base: TaskSpecification | None = None,
+        compact: bool = False,
     ) -> TaskSpecification:
         if isinstance(max_duration, bool) or not math.isfinite(max_duration):
             raise ValueError("task generation duration must be finite")
@@ -1190,9 +1213,22 @@ class ModelTaskInterpreter:
                         update={"message": "Task interpreter returned an invalid model response"}
                     )
                 raise TaskUnderstandingError(error, attempts=tuple(attempts)) from exc
+            # 退回通用声明消耗当前尝试。复用外层截止时间和两次调用上限。
+            if (
+                compact
+                and attempt == 1
+                and isinstance(response.action, ToolCallAction)
+                and response.action.tool_name == expected_tool
+                and set(response.action.arguments) == {"use_full"}
+                and response.action.arguments["use_full"] is True
+            ):
+                model_request, original_instructions = _task_specification_request(request)
+                compact = False
+                continue
             specification, feedback, cause, failure_message = _validate_model_specification(
                 response.action,
                 request=request,
+                compact=compact,
                 base=base,
             )
             if specification is not None:
@@ -1670,6 +1706,7 @@ def _validate_model_specification(
     action: FinishAction | ToolCallAction,
     *,
     request: TaskUnderstandingInput,
+    compact: bool = False,
     base: TaskSpecification | None = None,
 ) -> tuple[TaskSpecification | None, str, ValidationError | ValueError | None, str]:
     capability_catalogue = {cap.name: cap.output_schema for cap in request.capabilities}
@@ -1685,6 +1722,8 @@ def _validate_model_specification(
         )
     try:
         arguments: dict[str, JsonValue] = action.arguments
+        if compact:
+            arguments = expand_field_declaration(arguments, request)
         if _has_material_surface(request):
             arguments = _bind_time_requirement(arguments)
             proposal = arguments.get("action_proposal")
@@ -2020,7 +2059,7 @@ def _normalize_action_completion_criteria(
 
 
 def _validation_feedback(error: ValidationError | ValueError) -> str:
-    if isinstance(error, _LocatedDeclarationError):
+    if isinstance(error, (_LocatedDeclarationError, FieldDeclarationError)):
         return str(error)
     if isinstance(error, ValidationError):
         details: list[str] = []
@@ -2036,6 +2075,8 @@ def _specification_failure_code(
     failure_message: str,
 ) -> str:
     """Return a content-free schema location for persisted task-preparation diagnostics."""
+    if isinstance(error, FieldDeclarationError):
+        return "invalid_field_declaration"
     if isinstance(error, _LocatedDeclarationError):
         return error.code
     if isinstance(error, ValidationError):
