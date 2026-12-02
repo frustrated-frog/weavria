@@ -81,6 +81,12 @@ from .repair_feedback import (
     RepairTrial,
     compare_repair_trials,
 )
+from .required_reads import (
+    RequiredReadCase,
+    RequiredReadScore,
+    evaluate_required_reads,
+    summarize_required_reads,
+)
 from .summary_fidelity import (
     FidelityCase,
     FidelityComparison,
@@ -140,6 +146,8 @@ __all__ = [
     "RepairStep",
     "RepairStrategy",
     "RepairTrial",
+    "RequiredReadCase",
+    "RequiredReadScore",
     "TokenUsage",
     "bind_partial_delivery",
     "build_live_progress_experiment",
@@ -154,12 +162,14 @@ __all__ = [
     "evaluate_intent_decision",
     "evaluate_progress_control",
     "evaluate_progress_signals",
+    "evaluate_required_reads",
     "finish_reason_from_payload",
     "load_live_progress_dataset",
     "probe_request",
     "result_is_correct",
     "score_fidelity",
     "summarize_partial_deliveries",
+    "summarize_required_reads",
     "summarize_samples",
     "usage_from_payload",
 ]
